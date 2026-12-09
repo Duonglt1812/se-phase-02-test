@@ -21,6 +21,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import vn.edu.uet.cinema.TestcontainersConfiguration;
 import vn.edu.uet.cinema.business.auditorium.Auditorium;
 import vn.edu.uet.cinema.business.auditorium.AuditoriumService;
@@ -114,6 +115,7 @@ class AntiHoardingApiTest {
 		String customer = registerAndLoginCustomer();
 
 		String bookingId = JsonPath.read(mvc.perform(post("/api/bookings")
+				.with(remoteAddr("10.60.0.2"))
 				.header("Authorization", "Bearer " + customer)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -126,6 +128,7 @@ class AntiHoardingApiTest {
 			.andExpect(status().isNoContent());
 
 		mvc.perform(post("/api/bookings")
+				.with(remoteAddr("10.60.0.2"))
 				.header("Authorization", "Bearer " + customer)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -148,8 +151,10 @@ class AntiHoardingApiTest {
 		String customer2 = registerAndLoginCustomer();
 		String customer3 = registerAndLoginCustomer();
 		String admin = loginAdmin();
+		String clientIp = "10.60.0.1";
 
 		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
 				.header("Authorization", "Bearer " + customer1)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -157,14 +162,16 @@ class AntiHoardingApiTest {
 			.andExpect(status().isCreated());
 
 		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
 				.header("Authorization", "Bearer " + customer2)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
 					.formatted(showtime1, hall.seats().get(1).id())))
 			.andExpect(status().isCreated());
 
-		// Cap (2) reached for 127.0.0.1 while showtime1 holds exist.
+		// Cap (2) reached for clientIp while showtime1 holds exist.
 		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
 				.header("Authorization", "Bearer " + customer3)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -180,6 +187,7 @@ class AntiHoardingApiTest {
 			.andExpect(status().isOk());
 
 		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
 				.header("Authorization", "Bearer " + customer3)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -208,5 +216,12 @@ class AntiHoardingApiTest {
 			.andExpect(status().isOk())
 			.andReturn().getResponse().getContentAsString();
 		return JsonPath.read(body, "$.accessToken");
+	}
+
+	private static RequestPostProcessor remoteAddr(String ip) {
+		return request -> {
+			request.setRemoteAddr(ip);
+			return request;
+		};
 	}
 }
