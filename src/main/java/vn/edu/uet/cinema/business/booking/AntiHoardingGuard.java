@@ -91,15 +91,7 @@ public class AntiHoardingGuard {
 		if (!enabled) {
 			return;
 		}
-		Instant cooldownUntil = cooldowns.get(customerId);
-		if (cooldownUntil != null) {
-			if (now.isBefore(cooldownUntil)) {
-				long remainingSeconds = Duration.between(now, cooldownUntil).toSeconds() + 1;
-				throw new SeatHoardingException(
-					"Seat hoarding protection: account is in cooldown for " + remainingSeconds + " more second(s)");
-			}
-			cooldowns.remove(customerId, cooldownUntil);
-		}
+		checkCooldown(customerId, now);
 		if (maxActiveHoldsPerClient > 0 && clientKey != null && !clientKey.isBlank()) {
 			int[] activeCount = {0};
 			activeHoldsByClient.computeIfPresent(clientKey, (key, holds) -> {
@@ -123,9 +115,63 @@ public class AntiHoardingGuard {
 	}
 
 	/**
+	 * Atomically checks cooldown and per-client hold cap, reserving an in-flight slot under {@code bookingId}
+	 * so concurrent requests from the same client cannot race past {@code maxActiveHoldsPerClient} (C4).
+	 * Callers must release the slot via {@link #recordHoldReleased(UUID)} if creating the hold fails.
+	 */
+	public void acquireHoldSlot(UUID customerId, String clientKey, UUID bookingId, UUID showtimeId,
+		Instant expiresAt, Instant now) {
+		if (!enabled) {
+			return;
+		}
+		checkCooldown(customerId, now);
+		if (clientKey == null || clientKey.isBlank() || bookingId == null || expiresAt == null) {
+			return;
+		}
+		if (maxActiveHoldsPerClient <= 0) {
+			recordHoldCreated(customerId, clientKey, bookingId, showtimeId, expiresAt, now);
+			return;
+		}
+		evictIfOversized(now);
+		boolean[] acquired = {false};
+		activeHoldsByClient.compute(clientKey, (key, existing) -> {
+			List<ActiveHold> active = existing == null ? new ArrayList<>(1) : new ArrayList<>(existing.size() + 1);
+			if (existing != null) {
+				for (ActiveHold hold : existing) {
+					if (!hold.expiresAt().isAfter(now)) {
+						clientByBookingId.remove(hold.bookingId(), key);
+					} else if (!hold.bookingId().equals(bookingId)) {
+						active.add(hold);
+					}
+				}
+			}
+			if (active.size() >= maxActiveHoldsPerClient) {
+				return active.isEmpty() ? null : active;
+			}
+			active.add(new ActiveHold(bookingId, customerId, showtimeId, expiresAt));
+			clientByBookingId.put(bookingId, key);
+			acquired[0] = true;
+			return active;
+		});
+		if (!acquired[0]) {
+			throw new SeatHoardingException(
+				"Seat hoarding protection: client has reached maximum concurrent active holds ("
+					+ maxActiveHoldsPerClient + ")");
+		}
+	}
+
+	/**
 	 * Tracks a newly created Pending hold against the originating client/IP key.
 	 */
 	public void recordHoldCreated(UUID customerId, String clientKey, UUID bookingId, Instant expiresAt, Instant now) {
+		recordHoldCreated(customerId, clientKey, bookingId, null, expiresAt, now);
+	}
+
+	/**
+	 * Tracks a newly created Pending hold against the originating client/IP key and Showtime.
+	 */
+	public void recordHoldCreated(UUID customerId, String clientKey, UUID bookingId, UUID showtimeId,
+		Instant expiresAt, Instant now) {
 		if (!enabled || clientKey == null || clientKey.isBlank() || bookingId == null || expiresAt == null) {
 			return;
 		}
@@ -142,7 +188,7 @@ public class AntiHoardingGuard {
 					}
 				}
 			}
-			updated.add(new ActiveHold(bookingId, customerId, expiresAt));
+			updated.add(new ActiveHold(bookingId, customerId, showtimeId, expiresAt));
 			return updated;
 		});
 	}
@@ -167,6 +213,40 @@ public class AntiHoardingGuard {
 			}
 			return updated.isEmpty() ? null : updated;
 		});
+	}
+
+	/**
+	 * Releases all active hold slots associated with a cancelled Showtime so affected clients can rebook immediately (C4).
+	 */
+	public void releaseShowtimeHolds(UUID showtimeId) {
+		if (!enabled || showtimeId == null) {
+			return;
+		}
+		for (String clientKey : List.copyOf(activeHoldsByClient.keySet())) {
+			activeHoldsByClient.computeIfPresent(clientKey, (key, existing) -> {
+				List<ActiveHold> remaining = new ArrayList<>(existing.size());
+				for (ActiveHold hold : existing) {
+					if (showtimeId.equals(hold.showtimeId())) {
+						clientByBookingId.remove(hold.bookingId(), key);
+					} else {
+						remaining.add(hold);
+					}
+				}
+				return remaining.isEmpty() ? null : remaining;
+			});
+		}
+	}
+
+	private void checkCooldown(UUID customerId, Instant now) {
+		Instant cooldownUntil = cooldowns.get(customerId);
+		if (cooldownUntil != null) {
+			if (now.isBefore(cooldownUntil)) {
+				long remainingSeconds = Duration.between(now, cooldownUntil).toSeconds() + 1;
+				throw new SeatHoardingException(
+					"Seat hoarding protection: account is in cooldown for " + remainingSeconds + " more second(s)");
+			}
+			cooldowns.remove(customerId, cooldownUntil);
+		}
 	}
 
 	/**
@@ -277,6 +357,6 @@ public class AntiHoardingGuard {
 		}
 	}
 
-	private record ActiveHold(UUID bookingId, UUID customerId, Instant expiresAt) {
+	private record ActiveHold(UUID bookingId, UUID customerId, UUID showtimeId, Instant expiresAt) {
 	}
 }

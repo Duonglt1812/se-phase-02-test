@@ -7,7 +7,14 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import vn.edu.uet.cinema.business.ConflictException;
@@ -382,6 +389,93 @@ class ShowtimeServiceTest {
 
 		service.cancel(created.id(), CancellationReason.EMERGENCY, null, STARTS_AT);
 		assertThat(service.listEpoch()).isEqualTo(initialEpoch + 2);
+	}
+
+	@Test
+	void concurrentGetCannotPoisonScheduledCacheAcrossDeleteOrCancel() throws Exception {
+		AtomicBoolean pauseNextFindById = new AtomicBoolean(false);
+		CountDownLatch readerReadDb = new CountDownLatch(1);
+		CountDownLatch releaseReader = new CountDownLatch(1);
+		InMemoryShowtimes racingRepo = new InMemoryShowtimes(auditoriumRows, auditLogs) {
+			@Override
+			public Optional<Showtime> findById(UUID id) {
+				Optional<Showtime> result = super.findById(id);
+				if (pauseNextFindById.compareAndSet(true, false)) {
+					readerReadDb.countDown();
+					try {
+						if (!releaseReader.await(5, TimeUnit.SECONDS)) {
+							throw new AssertionError("Timed out waiting for writer");
+						}
+					} catch (InterruptedException ex) {
+						Thread.currentThread().interrupt();
+						throw new IllegalStateException(ex);
+					}
+				}
+				return result;
+			}
+		};
+		InMemorySeatInventory racingInventory = new InMemorySeatInventory(racingRepo, auditLogs);
+		ShowtimeService racingService = new ShowtimeService(movies, auditoriums, racingRepo, racingInventory);
+		UUID movieId = movie(90);
+		Showtime toDelete = racingService.create(movieId, auditoriumId, STARTS_AT, 100_000);
+
+		ExecutorService pool = Executors.newSingleThreadExecutor();
+		try {
+			// Race 1: slow get() reads SCHEDULED before delete() commits, then finishes after delete().
+			pauseNextFindById.set(true);
+			Future<Showtime> deleteReader = pool.submit(() -> racingService.get(toDelete.id()));
+			assertThat(readerReadDb.await(5, TimeUnit.SECONDS)).isTrue();
+			racingService.delete(toDelete.id(), STARTS_AT.minusSeconds(60));
+			releaseReader.countDown();
+			assertThat(deleteReader.get(5, TimeUnit.SECONDS).status()).isEqualTo(ShowtimeStatus.SCHEDULED);
+			assertThatThrownBy(() -> racingService.get(toDelete.id()))
+				.isInstanceOf(NotFoundException.class);
+			assertThatThrownBy(() -> racingService.getScheduled(toDelete.id()))
+				.isInstanceOf(NotFoundException.class);
+		} finally {
+			pool.shutdownNow();
+		}
+
+		// Race 2: slow get() reads SCHEDULED before cancel() commits, then finishes after cancel().
+		CountDownLatch cancelReaderReadDb = new CountDownLatch(1);
+		CountDownLatch releaseCancelReader = new CountDownLatch(1);
+		AtomicBoolean pauseCancelRead = new AtomicBoolean(false);
+		InMemoryShowtimes cancelRepo = new InMemoryShowtimes(auditoriumRows, auditLogs) {
+			@Override
+			public Optional<Showtime> findById(UUID id) {
+				Optional<Showtime> result = super.findById(id);
+				if (pauseCancelRead.compareAndSet(true, false)) {
+					cancelReaderReadDb.countDown();
+					try {
+						if (!releaseCancelReader.await(5, TimeUnit.SECONDS)) {
+							throw new AssertionError("Timed out waiting for cancel");
+						}
+					} catch (InterruptedException ex) {
+						Thread.currentThread().interrupt();
+						throw new IllegalStateException(ex);
+					}
+				}
+				return result;
+			}
+		};
+		InMemorySeatInventory cancelInventory = new InMemorySeatInventory(cancelRepo, auditLogs);
+		ShowtimeService cancelService = new ShowtimeService(movies, auditoriums, cancelRepo, cancelInventory);
+		Showtime createdToCancel = cancelService.create(movieId, auditoriumId, STARTS_AT.plusSeconds(28_800), 100_000);
+
+		ExecutorService pool2 = Executors.newSingleThreadExecutor();
+		try {
+			pauseCancelRead.set(true);
+			Future<Showtime> cancelReader = pool2.submit(() -> cancelService.get(createdToCancel.id()));
+			assertThat(cancelReaderReadDb.await(5, TimeUnit.SECONDS)).isTrue();
+			cancelService.cancel(createdToCancel.id(), CancellationReason.EMERGENCY, null, STARTS_AT.minusSeconds(60));
+			releaseCancelReader.countDown();
+			assertThat(cancelReader.get(5, TimeUnit.SECONDS).status()).isEqualTo(ShowtimeStatus.SCHEDULED);
+			assertThat(cancelService.get(createdToCancel.id()).status()).isEqualTo(ShowtimeStatus.CANCELLED);
+			assertThatThrownBy(() -> cancelService.getScheduled(createdToCancel.id()))
+				.isInstanceOf(ConflictException.class);
+		} finally {
+			pool2.shutdownNow();
+		}
 	}
 
 	private final Seat standard = new Seat(UUID.randomUUID(), "A", 1, SeatType.STANDARD);

@@ -50,46 +50,59 @@ public class BookingService {
 	}
 
 	public Booking book(UUID customerId, UUID showtimeId, List<UUID> seatIds, Instant now, String clientKey) {
-		antiHoarding.checkHoldAllowed(customerId, clientKey, now);
-		int count = seatIds.size();
-		if (count == 0 || count > MAX_SEATS) {
-			throw new InvalidBookingException("A Booking has 1 to " + MAX_SEATS + " Seats");
-		}
-		if (hasDuplicateSeatId(seatIds)) {
-			throw new InvalidBookingException("Duplicate seatIds");
-		}
-		Showtime showtime = showtimes.getScheduled(showtimeId);
-		if (!now.isBefore(showtime.startsAt())) {
-			throw new ConflictException("Showtime has already started");
-		}
-		Map<UUID, Seat> seats = showtimes.seatsById(showtime.auditoriumId());
-		long basePrice = showtime.basePrice();
-		List<BookedSeat> booked = new ArrayList<>(count);
-		for (int i = 0; i < count; i++) {
-			UUID id = seatIds.get(i);
-			Seat seat = seats.get(id);
-			if (seat == null) {
-				throw new InvalidBookingException("Seat " + id + " is not in the Showtime's Auditorium");
+		UUID bookingId = UUID.randomUUID();
+		Instant provisionalExpiresAt = now.plus(HOLD);
+		antiHoarding.acquireHoldSlot(customerId, clientKey, bookingId, showtimeId, provisionalExpiresAt, now);
+		boolean heldCommitted = false;
+		try {
+			int count = seatIds.size();
+			if (count == 0 || count > MAX_SEATS) {
+				throw new InvalidBookingException("A Booking has 1 to " + MAX_SEATS + " Seats");
 			}
-			booked.add(new BookedSeat(id, SeatPricing.price(seat.type(), basePrice)));
-		}
-		HoldOutcome outcome = inventory.hold(new Booking(UUID.randomUUID(), customerId, showtimeId,
-			BookingStatus.PENDING, now, now.plus(HOLD), booked), now);
-		return switch (outcome) {
-			case HoldOutcome.Held held -> {
-				antiHoarding.recordHoldCreated(customerId, clientKey, held.booking().id(),
-					held.booking().expiresAt(), now);
-				yield held.booking();
+			if (hasDuplicateSeatId(seatIds)) {
+				throw new InvalidBookingException("Duplicate seatIds");
 			}
-			case HoldOutcome.SeatsTaken taken -> throw new SeatsTakenException(taken.seatIds());
-			case HoldOutcome.ShowtimeCancelled cancelled -> throw new ConflictException("Showtime is Cancelled");
-			case HoldOutcome.ShowtimeGone gone -> throw new ConflictException("Showtime no longer exists");
-			case HoldOutcome.CustomerHasPending pending ->
-				throw new ConflictException("Customer already has a Pending Booking"
-					+ (pending.bookingId() != null ? " " + pending.bookingId() : ""));
-			case HoldOutcome.Busy busy ->
-				throw new ConflictException("Seats are being booked by others right now, try again");
-		};
+			Showtime showtime = showtimes.getScheduled(showtimeId);
+			if (!now.isBefore(showtime.startsAt())) {
+				throw new ConflictException("Showtime has already started");
+			}
+			Map<UUID, Seat> seats = showtimes.seatsById(showtime.auditoriumId());
+			long basePrice = showtime.basePrice();
+			List<BookedSeat> booked = new ArrayList<>(count);
+			for (int i = 0; i < count; i++) {
+				UUID id = seatIds.get(i);
+				Seat seat = seats.get(id);
+				if (seat == null) {
+					throw new InvalidBookingException("Seat " + id + " is not in the Showtime's Auditorium");
+				}
+				booked.add(new BookedSeat(id, SeatPricing.price(seat.type(), basePrice)));
+			}
+			HoldOutcome outcome = inventory.hold(new Booking(bookingId, customerId, showtimeId,
+				BookingStatus.PENDING, now, provisionalExpiresAt, booked), now);
+			return switch (outcome) {
+				case HoldOutcome.Held held -> {
+					if (!held.booking().id().equals(bookingId)) {
+						antiHoarding.recordHoldReleased(bookingId);
+						antiHoarding.recordHoldCreated(customerId, clientKey, held.booking().id(),
+							showtimeId, held.booking().expiresAt(), now);
+					}
+					heldCommitted = true;
+					yield held.booking();
+				}
+				case HoldOutcome.SeatsTaken taken -> throw new SeatsTakenException(taken.seatIds());
+				case HoldOutcome.ShowtimeCancelled cancelled -> throw new ConflictException("Showtime is Cancelled");
+				case HoldOutcome.ShowtimeGone gone -> throw new ConflictException("Showtime no longer exists");
+				case HoldOutcome.CustomerHasPending pending ->
+					throw new ConflictException("Customer already has a Pending Booking"
+						+ (pending.bookingId() != null ? " " + pending.bookingId() : ""));
+				case HoldOutcome.Busy busy ->
+					throw new ConflictException("Seats are being booked by others right now, try again");
+			};
+		} finally {
+			if (!heldCommitted) {
+				antiHoarding.recordHoldReleased(bookingId);
+			}
+		}
 	}
 
 	/** The Customer's own Bookings, newest first. */

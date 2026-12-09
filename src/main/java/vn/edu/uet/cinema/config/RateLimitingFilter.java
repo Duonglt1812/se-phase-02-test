@@ -12,7 +12,6 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -26,6 +25,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.UriUtils;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -37,7 +37,7 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 	public static final long DEFAULT_LOGIN_ACCOUNT_REFILL_TOKENS = 5L;
 	public static final long DEFAULT_LOGIN_ACCOUNT_DURATION_SECONDS = 60L;
 
-	private static final int MAX_LOGIN_BODY_PEEK_BYTES = 16 * 1024;
+	static final int MAX_LOGIN_BODY_PEEK_BYTES = 16 * 1024;
 	private static final int MAX_RAW_EMAIL_KEY_LENGTH = 320;
 
 	private final boolean enabled;
@@ -100,7 +100,7 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 		if (!enabled) {
 			return true;
 		}
-		String path = request.getRequestURI();
+		String path = resolveNormalizedPath(request);
 		return !path.startsWith("/api/");
 	}
 
@@ -108,40 +108,36 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 	protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
 		throws ServletException, IOException {
 
-		String path = request.getRequestURI();
+		String path = resolveNormalizedPath(request);
 		HttpServletRequest requestToPass = request;
 
 		if (path.startsWith("/api/auth/")) {
 			String clientIp = ClientIpResolver.resolve(request);
-			TokenBucket ipBucket = buckets.getOrCreate("auth:ip:" + clientIp,
-				k -> new TokenBucket(authCapacity, authRefillTokens, authDuration, nanoTimeSource));
-			TokenBucket.ConsumptionResult ipResult = ipBucket.tryConsume(1);
-			if (!ipResult.allowed()) {
-				writeRateLimitProblem(response, ipResult.retryAfterSeconds());
+			if (!consumeOrReject("auth:ip:" + clientIp, authCapacity, authRefillTokens, authDuration, response)) {
 				return;
 			}
 			// Check per-account limit only after IP passes, preventing unauthenticated JSON/bucket churn from a throttled IP.
 			if (isLoginPost(request, path)) {
 				LoginBodyPeek peek = peekLoginBody(request);
+				if (peek.payloadTooLarge()) {
+					writePayloadTooLargeProblem(response);
+					return;
+				}
 				requestToPass = peek.request();
-				if (peek.normalizedEmailKey() != null) {
-					TokenBucket accountBucket = buckets.getOrCreate("login:acct:" + peek.normalizedEmailKey(),
-						k -> new TokenBucket(loginAccountCapacity, loginAccountRefillTokens, loginAccountDuration,
-							nanoTimeSource));
-					TokenBucket.ConsumptionResult accountResult = accountBucket.tryConsume(1);
-					if (!accountResult.allowed()) {
-						writeRateLimitProblem(response, accountResult.retryAfterSeconds());
-						return;
-					}
+				if (peek.normalizedEmailKey() != null
+					&& !consumeOrReject("login:acct:" + peek.normalizedEmailKey(),
+						loginAccountCapacity, loginAccountRefillTokens, loginAccountDuration, response)) {
+					return;
 				}
 			}
+		} else if (isPasswordChangePost(request, path)) {
+			String key = resolveScopedKey("cred:user:", "cred:ip:", request);
+			if (!consumeOrReject(key, loginAccountCapacity, loginAccountRefillTokens, loginAccountDuration, response)) {
+				return;
+			}
 		} else {
-			String key = resolveApiKey(request);
-			TokenBucket bucket = buckets.getOrCreate(key,
-				k -> new TokenBucket(apiCapacity, apiRefillTokens, apiDuration, nanoTimeSource));
-			TokenBucket.ConsumptionResult result = bucket.tryConsume(1);
-			if (!result.allowed()) {
-				writeRateLimitProblem(response, result.retryAfterSeconds());
+			String key = resolveScopedKey("user:", "api:ip:", request);
+			if (!consumeOrReject(key, apiCapacity, apiRefillTokens, apiDuration, response)) {
 				return;
 			}
 		}
@@ -157,32 +153,80 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 		return buckets.size();
 	}
 
-	private String resolveApiKey(HttpServletRequest request) {
+	private boolean consumeOrReject(String key, long capacity, long refillTokens, Duration duration,
+		HttpServletResponse response) throws IOException {
+		TokenBucket bucket = buckets.getOrCreate(key,
+			k -> new TokenBucket(capacity, refillTokens, duration, nanoTimeSource));
+		TokenBucket.ConsumptionResult result = bucket.tryConsume(1);
+		if (!result.allowed()) {
+			writeRateLimitProblem(response, result.retryAfterSeconds());
+			return false;
+		}
+		return true;
+	}
+
+	private static String resolveScopedKey(String userPrefix, String ipPrefix, HttpServletRequest request) {
 		Authentication auth = SecurityContextHolder.getContext().getAuthentication();
 		if (auth != null && auth.isAuthenticated() && !"anonymousUser".equals(auth.getPrincipal())) {
-			return "user:" + auth.getName();
+			return userPrefix + auth.getName();
 		}
-		return "api:ip:" + ClientIpResolver.resolve(request);
+		return ipPrefix + ClientIpResolver.resolve(request);
 	}
 
 	private static boolean isLoginPost(HttpServletRequest request, String path) {
 		return "POST".equalsIgnoreCase(request.getMethod()) && "/api/auth/login".equals(path);
 	}
 
+	private static boolean isPasswordChangePost(HttpServletRequest request, String path) {
+		return "POST".equalsIgnoreCase(request.getMethod()) && "/api/me/password".equals(path);
+	}
+
+	private static String resolveNormalizedPath(HttpServletRequest request) {
+		String servletPath = request.getServletPath();
+		if (servletPath != null && !servletPath.isEmpty()) {
+			String pathInfo = request.getPathInfo();
+			String combined = pathInfo != null ? servletPath + pathInfo : servletPath;
+			return decodePathIfNeeded(combined);
+		}
+		String uri = request.getRequestURI();
+		if (uri == null || uri.isEmpty()) {
+			return "";
+		}
+		String decoded = decodePathIfNeeded(uri);
+		String contextPath = request.getContextPath();
+		if (contextPath != null && !contextPath.isEmpty() && decoded.startsWith(contextPath)) {
+			return decoded.substring(contextPath.length());
+		}
+		return decoded;
+	}
+
+	private static String decodePathIfNeeded(String path) {
+		if (path.indexOf('%') < 0) {
+			return path;
+		}
+		try {
+			return UriUtils.decode(path, StandardCharsets.UTF_8);
+		} catch (IllegalArgumentException ex) {
+			return path;
+		}
+	}
+
 	private static LoginBodyPeek peekLoginBody(HttpServletRequest request) throws IOException {
+		if (request.getContentLengthLong() > MAX_LOGIN_BODY_PEEK_BYTES) {
+			return LoginBodyPeek.tooLarge();
+		}
 		String contentType = request.getContentType();
 		if (contentType != null && !contentType.toLowerCase(Locale.ROOT).contains("json")) {
-			return new LoginBodyPeek(request, null);
+			return new LoginBodyPeek(request, null, false);
 		}
 		ServletInputStream raw = request.getInputStream();
-		byte[] prefix = raw.readNBytes(MAX_LOGIN_BODY_PEEK_BYTES + 1);
-		if (prefix.length > MAX_LOGIN_BODY_PEEK_BYTES) {
-			// Body exceeds bounded peek size: replay prefix + remaining stream without buffering full payload in RAM.
-			return new LoginBodyPeek(new ReplayableBodyRequest(request, prefix, raw), null);
+		byte[] body = raw.readNBytes(MAX_LOGIN_BODY_PEEK_BYTES + 1);
+		if (body.length > MAX_LOGIN_BODY_PEEK_BYTES) {
+			return LoginBodyPeek.tooLarge();
 		}
-		HttpServletRequest wrapped = new ReplayableBodyRequest(request, prefix, null);
-		String emailKey = prefix.length == 0 ? null : extractNormalizedEmailKey(prefix);
-		return new LoginBodyPeek(wrapped, emailKey);
+		HttpServletRequest wrapped = new ReplayableBodyRequest(request, body);
+		String emailKey = body.length == 0 ? null : extractNormalizedEmailKey(body);
+		return new LoginBodyPeek(wrapped, emailKey, false);
 	}
 
 	private static String extractNormalizedEmailKey(byte[] body) {
@@ -230,7 +274,19 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 				.formatted(retryAfterSeconds));
 	}
 
-	private record LoginBodyPeek(HttpServletRequest request, String normalizedEmailKey) {
+	private void writePayloadTooLargeProblem(HttpServletResponse response) throws IOException {
+		response.setStatus(HttpStatus.CONTENT_TOO_LARGE.value());
+		response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
+		response.getWriter().write(
+			"{\"type\":\"about:blank\",\"title\":\"Content Too Large\",\"status\":413,\"detail\":\"Login request body exceeds the maximum allowed size of %d bytes.\"}"
+				.formatted(MAX_LOGIN_BODY_PEEK_BYTES));
+	}
+
+	private record LoginBodyPeek(HttpServletRequest request, String normalizedEmailKey, boolean payloadTooLarge) {
+
+		private static LoginBodyPeek tooLarge() {
+			return new LoginBodyPeek(null, null, true);
+		}
 	}
 
 	private static final class ReplayableBodyRequest extends HttpServletRequestWrapper {
@@ -238,10 +294,9 @@ public class RateLimitingFilter extends OncePerRequestFilter {
 		private final InputStream stream;
 		private ServletInputStream cachedServletStream;
 
-		ReplayableBodyRequest(HttpServletRequest request, byte[] prefix, InputStream tail) {
+		ReplayableBodyRequest(HttpServletRequest request, byte[] body) {
 			super(request);
-			ByteArrayInputStream head = new ByteArrayInputStream(prefix);
-			this.stream = tail == null ? head : new SequenceInputStream(head, tail);
+			this.stream = new ByteArrayInputStream(body);
 		}
 
 		@Override

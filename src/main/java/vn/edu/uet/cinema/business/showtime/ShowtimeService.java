@@ -6,9 +6,11 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import vn.edu.uet.cinema.business.ConflictException;
 import vn.edu.uet.cinema.business.NotFoundException;
 import vn.edu.uet.cinema.business.audit.AuditAction;
@@ -30,27 +32,40 @@ public class ShowtimeService {
 	private static final int MAX_NOTE_LENGTH = 200;
 	private static final int MAX_LIST_CACHE_ENTRIES = 1024;
 	private static final int MAX_PRICED_SEATS_CACHE_ENTRIES = 4096;
+	private static final int MAX_SCHEDULED_CACHE_ENTRIES = 4096;
+	private static final long SCHEDULED_CACHE_TTL_NANOS = 30_000_000_000L;
 
 	private record ListKey(Instant fromInclusive, Instant toExclusive, UUID cinemaId, UUID movieId) {
+	}
+
+	private record CachedShowtime(Showtime showtime, long cachedAtNanos) {
 	}
 
 	private final MovieService movies;
 	private final AuditoriumService auditoriums;
 	private final ShowtimeRepository showtimes;
 	private final SeatInventory inventory;
+	private final Consumer<UUID> onShowtimeCancelled;
 	private final Map<UUID, List<Seat>> layouts = new ConcurrentHashMap<>();
 	private final Map<UUID, Map<UUID, Seat>> seatsByIdCache = new ConcurrentHashMap<>();
-	private final Map<UUID, Showtime> scheduledCache = new ConcurrentHashMap<>();
+	private final Map<UUID, CachedShowtime> scheduledCache = new ConcurrentHashMap<>();
+	private final AtomicLong scheduledEpoch = new AtomicLong();
 	private final Map<UUID, List<PricedSeat>> pricedSeatsCache = new ConcurrentHashMap<>();
 	private final Map<ListKey, List<Showtime>> listCache = new ConcurrentHashMap<>();
 	private final AtomicLong listEpoch = new AtomicLong();
 
 	public ShowtimeService(MovieService movies, AuditoriumService auditoriums, ShowtimeRepository showtimes,
 		SeatInventory inventory) {
+		this(movies, auditoriums, showtimes, inventory, showtimeId -> {});
+	}
+
+	public ShowtimeService(MovieService movies, AuditoriumService auditoriums, ShowtimeRepository showtimes,
+		SeatInventory inventory, Consumer<UUID> onShowtimeCancelled) {
 		this.movies = movies;
 		this.auditoriums = auditoriums;
 		this.showtimes = showtimes;
 		this.inventory = inventory;
+		this.onShowtimeCancelled = Objects.requireNonNull(onShowtimeCancelled, "onShowtimeCancelled must not be null");
 	}
 
 	public Showtime create(UUID movieId, UUID auditoriumId, Instant startsAt, long basePrice) {
@@ -90,19 +105,28 @@ public class ShowtimeService {
 		}
 		invalidateListCache();
 		if (actorId != null && saved.status() == ShowtimeStatus.SCHEDULED) {
-			scheduledCache.put(saved.id(), saved);
+			cacheScheduled(saved, System.nanoTime());
 		}
 		return saved;
 	}
 
 	public Showtime get(UUID id) {
-		Showtime cached = scheduledCache.get(id);
+		long nowNanos = System.nanoTime();
+		CachedShowtime cached = scheduledCache.get(id);
 		if (cached != null) {
-			return cached;
+			if (nowNanos - cached.cachedAtNanos() < SCHEDULED_CACHE_TTL_NANOS) {
+				return cached.showtime();
+			}
+			scheduledCache.remove(id, cached);
 		}
+		long epochBeforeRead = scheduledEpoch.get();
 		Showtime showtime = showtimes.findById(id).orElseThrow(() -> new NotFoundException("Showtime not found"));
-		if (showtime.status() == ShowtimeStatus.SCHEDULED) {
-			scheduledCache.putIfAbsent(id, showtime);
+		// Skip caching if a cancel/delete happened during the DB read so stale SCHEDULED entries cannot poison the cache.
+		if (showtime.status() == ShowtimeStatus.SCHEDULED && scheduledEpoch.get() == epochBeforeRead) {
+			CachedShowtime entry = cacheScheduled(showtime, System.nanoTime());
+			if (scheduledEpoch.get() != epochBeforeRead) {
+				scheduledCache.remove(id, entry);
+			}
 		}
 		return showtime;
 	}
@@ -111,8 +135,7 @@ public class ShowtimeService {
 	public Showtime getScheduled(UUID id) {
 		Showtime showtime = get(id);
 		if (showtime.status() == ShowtimeStatus.CANCELLED) {
-			scheduledCache.remove(id);
-			pricedSeatsCache.remove(id);
+			invalidateScheduledCache(id);
 			throw new ConflictException("Showtime is Cancelled");
 		}
 		return showtime;
@@ -224,6 +247,21 @@ public class ShowtimeService {
 		listCache.clear();
 	}
 
+	private CachedShowtime cacheScheduled(Showtime showtime, long nowNanos) {
+		if (scheduledCache.size() >= MAX_SCHEDULED_CACHE_ENTRIES) {
+			scheduledCache.clear();
+		}
+		CachedShowtime entry = new CachedShowtime(showtime, nowNanos);
+		CachedShowtime existing = scheduledCache.putIfAbsent(showtime.id(), entry);
+		return existing != null ? existing : entry;
+	}
+
+	private void invalidateScheduledCache(UUID id) {
+		scheduledEpoch.incrementAndGet();
+		scheduledCache.remove(id);
+		pricedSeatsCache.remove(id);
+	}
+
 	/** Its Pending Bookings are deleted and its Confirmed ones become Refunded. A blank note counts as no note. */
 	public Showtime cancel(UUID id, CancellationReason reason, String note, Instant now) {
 		return cancel(null, id, reason, note, now);
@@ -242,11 +280,11 @@ public class ShowtimeService {
 		CancelOutcome outcome = actorId == null
 			? inventory.cancel(id, cancellation, now)
 			: inventory.cancel(actorId, id, cancellation, now);
-		scheduledCache.remove(id);
-		pricedSeatsCache.remove(id);
+		invalidateScheduledCache(id);
 		return switch (outcome) {
 			case CancelOutcome.Cancelled cancelled -> {
 				invalidateListCache();
+				onShowtimeCancelled.accept(id);
 				Showtime showtime = get(id);
 				yield new Showtime(showtime.id(), showtime.movieId(),
 					showtime.auditoriumId(), showtime.startsAt(), showtime.endsAt(), showtime.basePrice(),
@@ -264,15 +302,19 @@ public class ShowtimeService {
 	}
 
 	public void delete(UUID actorId, UUID id, Instant now) {
-		scheduledCache.remove(id);
-		pricedSeatsCache.remove(id);
 		DeleteOutcome outcome = actorId == null
 			? inventory.delete(id, now)
 			: inventory.delete(actorId, id, now);
 		switch (outcome) {
-			case DeleteOutcome.Deleted deleted -> invalidateListCache();
+			case DeleteOutcome.Deleted deleted -> {
+				invalidateScheduledCache(id);
+				invalidateListCache();
+			}
 			case DeleteOutcome.HasBookings hasBookings -> throw new ConflictException("Showtime has Bookings");
-			case DeleteOutcome.NotFound notFound -> throw new NotFoundException("Showtime not found");
+			case DeleteOutcome.NotFound notFound -> {
+				invalidateScheduledCache(id);
+				throw new NotFoundException("Showtime not found");
+			}
 		}
 	}
 }

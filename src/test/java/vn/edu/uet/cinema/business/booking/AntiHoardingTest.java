@@ -8,8 +8,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import vn.edu.uet.cinema.business.auditorium.Auditorium;
 import vn.edu.uet.cinema.business.auditorium.AuditoriumService;
@@ -23,6 +30,7 @@ import vn.edu.uet.cinema.business.showtime.InMemoryShowtimes;
 import vn.edu.uet.cinema.business.showtime.Showtime;
 import vn.edu.uet.cinema.business.showtime.ShowtimeService;
 import vn.edu.uet.cinema.business.showtime.inventory.Booking;
+import vn.edu.uet.cinema.business.showtime.inventory.CancellationReason;
 import vn.edu.uet.cinema.business.showtime.inventory.InMemorySeatInventory;
 
 class AntiHoardingTest {
@@ -194,5 +202,117 @@ class AntiHoardingTest {
 			.doesNotThrowAnyException();
 
 		assertThat(b3.id()).isNotNull();
+	}
+
+	@Test
+	void concurrentBookingsFromSameIpNeverExceedMaxActiveHoldsAndFailedHoldsReleaseSlot() throws Exception {
+		InMemoryAuditoriums auditoriumRows = new InMemoryAuditoriums();
+		InMemoryShowtimes showtimeRows = new InMemoryShowtimes(auditoriumRows);
+		InMemorySeatInventory inventory = new InMemorySeatInventory(showtimeRows);
+		CinemaService cinemas = new CinemaService(new InMemoryCinemas(), auditoriumRows);
+		AuditoriumService auditoriums = new AuditoriumService(cinemas, auditoriumRows, showtimeRows);
+		MovieService movies = new MovieService(new InMemoryMovies(), showtimeRows);
+		AntiHoardingGuard configured = new AntiHoardingGuard(
+			true, Duration.ofSeconds(5), 3, Duration.ofMinutes(2), 3);
+		ShowtimeService showtimes = new ShowtimeService(movies, auditoriums, showtimeRows, inventory,
+			configured::releaseShowtimeHolds);
+		BookingService bookings = new BookingService(showtimes, inventory, inventory, configured);
+
+		UUID cinemaId = cinemas.create("C4 Concurrency Cinema", "1 Street").id();
+		Auditorium hall = auditoriums.create(cinemaId, "Hall", 2, 6, List.of(), List.of());
+		UUID movieId = movies.create("Movie", "Desc", 90, "Drama", AgeRating.P,
+			LocalDate.parse("2026-09-01"), "poster").id();
+		Showtime showtime = showtimes.create(movieId, hall.id(), NOW.plus(2, ChronoUnit.HOURS), 100_000);
+
+		String sharedIp = "198.51.100.77";
+		int threads = 10;
+		CountDownLatch ready = new CountDownLatch(threads);
+		CountDownLatch go = new CountDownLatch(1);
+		AtomicInteger succeeded = new AtomicInteger();
+		AtomicInteger hoardingBlocked = new AtomicInteger();
+		ExecutorService pool = Executors.newFixedThreadPool(threads);
+		try {
+			List<Future<?>> futures = new ArrayList<>();
+			for (int i = 0; i < threads; i++) {
+				UUID seatId = hall.seats().get(i).id();
+				UUID customer = UUID.randomUUID();
+				futures.add(pool.submit(() -> {
+					ready.countDown();
+					if (!go.await(5, TimeUnit.SECONDS)) {
+						throw new AssertionError("Timed out at start gate");
+					}
+					try {
+						bookings.book(customer, showtime.id(), List.of(seatId), NOW, sharedIp);
+						succeeded.incrementAndGet();
+					} catch (SeatHoardingException ex) {
+						hoardingBlocked.incrementAndGet();
+					}
+					return null;
+				}));
+			}
+			assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+			go.countDown();
+			for (Future<?> f : futures) {
+				f.get(5, TimeUnit.SECONDS);
+			}
+		} finally {
+			pool.shutdownNow();
+		}
+
+		assertThat(succeeded).hasValue(3);
+		assertThat(hoardingBlocked).hasValue(7);
+
+		// A failed hold (e.g. SeatsTakenException) on another IP must release its provisional slot immediately.
+		String otherIp = "198.51.100.88";
+		UUID takenSeat = hall.seats().get(10).id();
+		UUID freeSeat = hall.seats().get(11).id();
+		bookings.book(UUID.randomUUID(), showtime.id(), List.of(takenSeat), NOW, "203.0.113.50");
+		for (int i = 0; i < 3; i++) {
+			assertThatThrownBy(() -> bookings.book(UUID.randomUUID(), showtime.id(), List.of(takenSeat), NOW, otherIp))
+				.isInstanceOf(SeatsTakenException.class);
+		}
+		assertThatCode(() -> bookings.book(UUID.randomUUID(), showtime.id(), List.of(freeSeat), NOW, otherIp))
+			.doesNotThrowAnyException();
+	}
+
+	@Test
+	void cancellingShowtimeReleasesAntiHoardingIpSlotsForRebooking() {
+		InMemoryAuditoriums auditoriumRows = new InMemoryAuditoriums();
+		InMemoryShowtimes showtimeRows = new InMemoryShowtimes(auditoriumRows);
+		InMemorySeatInventory inventory = new InMemorySeatInventory(showtimeRows);
+		CinemaService cinemas = new CinemaService(new InMemoryCinemas(), auditoriumRows);
+		AuditoriumService auditoriums = new AuditoriumService(cinemas, auditoriumRows, showtimeRows);
+		MovieService movies = new MovieService(new InMemoryMovies(), showtimeRows);
+		AntiHoardingGuard configured = new AntiHoardingGuard(
+			true, Duration.ofSeconds(5), 3, Duration.ofMinutes(2), 2);
+		ShowtimeService showtimes = new ShowtimeService(movies, auditoriums, showtimeRows, inventory,
+			configured::releaseShowtimeHolds);
+		BookingService bookings = new BookingService(showtimes, inventory, inventory, configured);
+
+		UUID cinemaId = cinemas.create("C4 Cancel Cinema", "1 Street").id();
+		Auditorium hall = auditoriums.create(cinemaId, "Hall", 1, 4, List.of(), List.of());
+		UUID movieId = movies.create("Movie", "Desc", 90, "Drama", AgeRating.P,
+			LocalDate.parse("2026-09-01"), "poster").id();
+		Showtime showtime1 = showtimes.create(movieId, hall.id(), NOW.plus(2, ChronoUnit.HOURS), 100_000);
+		Showtime showtime2 = showtimes.create(movieId, hall.id(), NOW.plus(6, ChronoUnit.HOURS), 100_000);
+
+		String sharedIp = "198.51.100.90";
+		bookings.book(UUID.randomUUID(), showtime1.id(), List.of(hall.seats().get(0).id()), NOW, sharedIp);
+		bookings.book(UUID.randomUUID(), showtime1.id(), List.of(hall.seats().get(1).id()), NOW, sharedIp);
+
+		// At cap: 3rd attempt on replacement showtime is blocked while showtime1 holds are active.
+		assertThatThrownBy(() -> bookings.book(UUID.randomUUID(), showtime2.id(),
+			List.of(hall.seats().get(0).id()), NOW.plusSeconds(10), sharedIp))
+			.isInstanceOf(SeatHoardingException.class);
+
+		// Cancelling showtime1 removes its Pending bookings and frees the IP slots immediately.
+		showtimes.cancel(showtime1.id(), CancellationReason.EQUIPMENT_FAILURE, "Projector down", NOW.plusSeconds(20));
+
+		assertThatCode(() -> bookings.book(UUID.randomUUID(), showtime2.id(),
+			List.of(hall.seats().get(0).id()), NOW.plusSeconds(30), sharedIp))
+			.doesNotThrowAnyException();
+		assertThatCode(() -> bookings.book(UUID.randomUUID(), showtime2.id(),
+			List.of(hall.seats().get(1).id()), NOW.plusSeconds(30), sharedIp))
+			.doesNotThrowAnyException();
 	}
 }

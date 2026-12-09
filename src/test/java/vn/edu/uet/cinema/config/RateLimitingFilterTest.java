@@ -278,16 +278,15 @@ class RateLimitingFilterTest {
 	}
 
 	@Test
-	void loginMalformedAndOversizedPayloadsPassThroughIntact() throws ServletException, IOException {
+	void loginMalformedPayloadsWithinLimitPassThroughIntact() throws ServletException, IOException {
 		RateLimitingFilter filter = new RateLimitingFilter(true, 10, 10, 60, 10, 10, 60);
 		FilterChain chain = mock(FilterChain.class);
 
 		String malformed = "{\"email\":\"alice@example.com\",}";
-		String oversized = "{\"email\":\"alice@example.com\",\"password\":\"" + "x".repeat(20_000) + "\"}";
 		doAnswer(inv -> {
 			HttpServletRequest passed = inv.getArgument(0);
 			String read = new String(passed.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-			assertThat(read).isIn(malformed, oversized);
+			assertThat(read).isEqualTo(malformed);
 			return null;
 		}).when(chain).doFilter(any(), any());
 
@@ -298,15 +297,53 @@ class RateLimitingFilterTest {
 		MockHttpServletResponse badRes = new MockHttpServletResponse();
 		filter.doFilter(badReq, badRes, chain);
 		assertThat(badRes.getStatus()).isEqualTo(200);
+		verify(chain, times(1)).doFilter(any(), any());
+	}
 
+	@Test
+	void loginOversizedPayloadsAreRejectedFailClosed() throws ServletException, IOException {
+		RateLimitingFilter filter = new RateLimitingFilter(true, 10, 10, 60, 1, 1, 60);
+		FilterChain chain = mock(FilterChain.class);
+
+		// Exactly MAX_LOGIN_BODY_PEEK_BYTES (16 KB) is still allowed and subject to per-account rate limit.
+		String jsonPayload = "{\"email\":\"padded@example.com\",\"password\":\"pw\"}";
+		String exactLimit = " ".repeat(RateLimitingFilter.MAX_LOGIN_BODY_PEEK_BYTES - jsonPayload.length()) + jsonPayload;
+		MockHttpServletRequest exactReq = new MockHttpServletRequest("POST", "/api/auth/login");
+		exactReq.setRemoteAddr("10.2.0.2");
+		exactReq.setContentType("application/json");
+		exactReq.setContent(exactLimit.getBytes(StandardCharsets.UTF_8));
+		MockHttpServletResponse exactRes = new MockHttpServletResponse();
+		filter.doFilter(exactReq, exactRes, chain);
+		assertThat(exactRes.getStatus()).isEqualTo(200);
+		verify(chain, times(1)).doFilter(any(), eq(exactRes));
+
+		// Exceeding MAX_LOGIN_BODY_PEEK_BYTES by 1 byte fails closed with 413 (both with Content-Length and chunked -1).
+		String oversized = " " + exactLimit;
 		MockHttpServletRequest bigReq = new MockHttpServletRequest("POST", "/api/auth/login");
-		bigReq.setRemoteAddr("10.2.0.2");
+		bigReq.setRemoteAddr("10.2.0.3");
 		bigReq.setContentType("application/json");
 		bigReq.setContent(oversized.getBytes(StandardCharsets.UTF_8));
 		MockHttpServletResponse bigRes = new MockHttpServletResponse();
 		filter.doFilter(bigReq, bigRes, chain);
-		assertThat(bigRes.getStatus()).isEqualTo(200);
-		verify(chain, times(2)).doFilter(any(), any());
+		assertThat(bigRes.getStatus()).isEqualTo(413);
+		assertThat(bigRes.getContentType()).isEqualTo("application/problem+json");
+		assertThat(bigRes.getContentAsString()).contains("\"status\":413");
+		verify(chain, never()).doFilter(any(), eq(bigRes));
+
+		MockHttpServletRequest chunkedBigReq = new MockHttpServletRequest("POST", "/api/auth/login") {
+			@Override
+			public long getContentLengthLong() {
+				return -1L;
+			}
+		};
+		chunkedBigReq.setRemoteAddr("10.2.0.4");
+		chunkedBigReq.setContentType("application/json");
+		chunkedBigReq.setContent(oversized.getBytes(StandardCharsets.UTF_8));
+		MockHttpServletResponse chunkedBigRes = new MockHttpServletResponse();
+		filter.doFilter(chunkedBigReq, chunkedBigRes, chain);
+		assertThat(chunkedBigRes.getStatus()).isEqualTo(413);
+		assertThat(chunkedBigRes.getContentType()).isEqualTo("application/problem+json");
+		verify(chain, never()).doFilter(any(), eq(chunkedBigRes));
 	}
 
 	@Test
@@ -329,5 +366,90 @@ class RateLimitingFilterTest {
 
 		assertThat(secondRes.getStatus()).isEqualTo(429);
 		assertThat(filter.bucketCount()).isEqualTo(1);
+	}
+
+	@Test
+	void percentEncodedPathsCannotBypassAuthLoginOrApiRateLimits() throws ServletException, IOException {
+		RateLimitingFilter filter = new RateLimitingFilter(
+			true, 10, 10, 60, 1, 1, 60, 1, 1, 60, 100, 600);
+		FilterChain chain = mock(FilterChain.class);
+
+		// First attempt on canonical path consumes the single per-account login token.
+		MockHttpServletRequest canonical = new MockHttpServletRequest("POST", "/api/auth/login");
+		canonical.setRemoteAddr("10.4.0.1");
+		canonical.setContentType("application/json");
+		canonical.setContent("{\"email\":\"target@example.com\",\"password\":\"bad1\"}".getBytes(StandardCharsets.UTF_8));
+		MockHttpServletResponse canonicalRes = new MockHttpServletResponse();
+		filter.doFilter(canonical, canonicalRes, chain);
+		assertThat(canonicalRes.getStatus()).isEqualTo(200);
+
+		// Percent-encoded variants (both raw-URI-only mocks and Tomcat-style decoded servletPath) must still hit login:acct.
+		for (String encodedPath : List.of("/%61pi/auth/login", "/api/%61uth/login", "/api/auth/%6cogin")) {
+			MockHttpServletRequest rawOnly = new MockHttpServletRequest("POST", encodedPath);
+			rawOnly.setRemoteAddr("10.4.0.2");
+			rawOnly.setContentType("application/json");
+			rawOnly.setContent("{\"email\":\"target@example.com\",\"password\":\"bad2\"}".getBytes(StandardCharsets.UTF_8));
+			MockHttpServletResponse rawOnlyRes = new MockHttpServletResponse();
+			filter.doFilter(rawOnly, rawOnlyRes, chain);
+			assertThat(rawOnlyRes.getStatus()).isEqualTo(429);
+
+			MockHttpServletRequest tomcatStyle = new MockHttpServletRequest("POST", encodedPath);
+			tomcatStyle.setServletPath("/api/auth/login");
+			tomcatStyle.setRemoteAddr("10.4.0.3");
+			tomcatStyle.setContentType("application/json");
+			tomcatStyle.setContent("{\"email\":\"target@example.com\",\"password\":\"bad3\"}".getBytes(StandardCharsets.UTF_8));
+			MockHttpServletResponse tomcatRes = new MockHttpServletResponse();
+			filter.doFilter(tomcatStyle, tomcatRes, chain);
+			assertThat(tomcatRes.getStatus()).isEqualTo(429);
+		}
+
+		// Non-auth API routes using percent-encoding must not skip the filter either.
+		MockHttpServletRequest api1 = new MockHttpServletRequest("GET", "/%61pi/movies");
+		api1.setRemoteAddr("10.4.0.4");
+		MockHttpServletResponse apiRes1 = new MockHttpServletResponse();
+		filter.doFilter(api1, apiRes1, chain);
+		assertThat(apiRes1.getStatus()).isEqualTo(200);
+
+		MockHttpServletRequest api2 = new MockHttpServletRequest("GET", "/%61pi/movies");
+		api2.setRemoteAddr("10.4.0.4");
+		MockHttpServletResponse apiRes2 = new MockHttpServletResponse();
+		filter.doFilter(api2, apiRes2, chain);
+		assertThat(apiRes2.getStatus()).isEqualTo(429);
+	}
+
+	@Test
+	void passwordChangeUsesCredentialBucketPerUserAndDoesNotThrottleGeneralApi() throws ServletException, IOException {
+		RateLimitingFilter filter = new RateLimitingFilter(
+			true, 60, 60, 60, 2, 2, 60, 100, 100, 60, 100, 600);
+		FilterChain chain = mock(FilterChain.class);
+
+		SecurityContextHolder.getContext().setAuthentication(
+			new UsernamePasswordAuthenticationToken("user-cred-1", "n/a",
+				List.of(new SimpleGrantedAuthority("ROLE_CUSTOMER"))));
+
+		for (int i = 0; i < 2; i++) {
+			MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/me/password");
+			req.setRemoteAddr("10.5.0." + (i + 1));
+			MockHttpServletResponse res = new MockHttpServletResponse();
+			filter.doFilter(req, res, chain);
+			assertThat(res.getStatus()).isEqualTo(200);
+		}
+
+		// 3rd password change attempt (even via percent-encoded path and a new IP) hits credential limit.
+		MockHttpServletRequest throttled = new MockHttpServletRequest("POST", "/%61pi/me/password");
+		throttled.setRemoteAddr("10.5.0.99");
+		MockHttpServletResponse throttledRes = new MockHttpServletResponse();
+		filter.doFilter(throttled, throttledRes, chain);
+		assertThat(throttledRes.getStatus()).isEqualTo(429);
+		assertThat(throttledRes.getContentType()).isEqualTo("application/problem+json");
+		assertThat(throttledRes.getHeader("Retry-After")).isNotNull();
+
+		// General API calls for the same user remain unaffected by the credential bucket.
+		MockHttpServletRequest meGet = new MockHttpServletRequest("GET", "/api/me");
+		meGet.setRemoteAddr("10.5.0.99");
+		MockHttpServletResponse meGetRes = new MockHttpServletResponse();
+		filter.doFilter(meGet, meGetRes, chain);
+		assertThat(meGetRes.getStatus()).isEqualTo(200);
+		verify(chain, times(3)).doFilter(any(), any());
 	}
 }

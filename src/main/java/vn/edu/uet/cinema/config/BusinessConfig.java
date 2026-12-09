@@ -95,21 +95,26 @@ class BusinessConfig {
 	}
 
 	@Bean
-	ShowtimeService showtimeService(MovieService movies, AuditoriumService auditoriums, ShowtimeRepository showtimes,
-		SeatInventory inventory) {
-		return new ShowtimeService(movies, auditoriums, showtimes, inventory);
-	}
-
-	@Bean
-	BookingService bookingService(ShowtimeService showtimes, BookingRepository bookings, SeatInventory inventory,
+	AntiHoardingGuard antiHoardingGuard(
 		@Value("${app.anti-hoarding.enabled:true}") boolean antiHoardingEnabled,
 		@Value("${app.anti-hoarding.abandon-cooldown-seconds:5}") long abandonCooldownSeconds,
 		@Value("${app.anti-hoarding.max-abandons-in-window:3}") int maxAbandonsInWindow,
 		@Value("${app.anti-hoarding.repeated-abandon-penalty-seconds:120}") long repeatedAbandonPenaltySeconds,
 		@Value("${app.anti-hoarding.max-active-holds-per-ip:3}") int maxActiveHoldsPerIp) {
-		return new BookingService(showtimes, bookings, inventory,
-			new AntiHoardingGuard(antiHoardingEnabled, Duration.ofSeconds(abandonCooldownSeconds),
-				maxAbandonsInWindow, Duration.ofSeconds(repeatedAbandonPenaltySeconds), maxActiveHoldsPerIp));
+		return new AntiHoardingGuard(antiHoardingEnabled, Duration.ofSeconds(abandonCooldownSeconds),
+			maxAbandonsInWindow, Duration.ofSeconds(repeatedAbandonPenaltySeconds), maxActiveHoldsPerIp);
+	}
+
+	@Bean
+	ShowtimeService showtimeService(MovieService movies, AuditoriumService auditoriums, ShowtimeRepository showtimes,
+		SeatInventory inventory, AntiHoardingGuard antiHoarding) {
+		return new ShowtimeService(movies, auditoriums, showtimes, inventory, antiHoarding::releaseShowtimeHolds);
+	}
+
+	@Bean
+	BookingService bookingService(ShowtimeService showtimes, BookingRepository bookings, SeatInventory inventory,
+		AntiHoardingGuard antiHoarding) {
+		return new BookingService(showtimes, bookings, inventory, antiHoarding);
 	}
 
 	/** Seeds the initial bootstrap Admin from ADMIN_EMAIL / ADMIN_PASSWORD when absent (S4). */

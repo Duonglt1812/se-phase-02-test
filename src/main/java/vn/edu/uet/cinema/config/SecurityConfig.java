@@ -84,6 +84,7 @@ public class SecurityConfig {
 		"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
 	static final String PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=()";
 	static final long HSTS_MAX_AGE_SECONDS = Duration.ofDays(365).toSeconds();
+	static final int BCRYPT_MAX_PASSWORD_BYTES = 72;
 
 	private static final String[] CATALOGUE = {"/api/cinemas/**", "/api/auditoriums/**", "/api/movies/**",
 		"/api/showtimes/**"};
@@ -136,7 +137,7 @@ public class SecurityConfig {
 				auth.requestMatchers(GET, CATALOGUE).permitAll()
 					.requestMatchers(CATALOGUE).hasRole("ADMIN")
 					.requestMatchers("/api/admin/**").hasRole("ADMIN")
-					.requestMatchers("/actuator/metrics/**").hasRole("ADMIN")
+					.requestMatchers("/actuator", "/actuator/**").hasRole("ADMIN")
 					.anyRequest().authenticated();
 			})
 			.exceptionHandling(ex -> ex.authenticationEntryPoint(unauthorized).accessDeniedHandler(forbidden))
@@ -292,14 +293,26 @@ public class SecurityConfig {
 		return new PasswordHasher() {
 			@Override
 			public String hash(String rawPassword) {
+				if (!isWithinBcryptByteLimit(rawPassword)) {
+					throw new IllegalArgumentException("Password exceeds BCrypt 72-byte limit");
+				}
 				return bcrypt.encode(rawPassword);
 			}
 
 			@Override
 			public boolean matches(String rawPassword, String hash) {
-				return bcrypt.matches(rawPassword, hash);
+				boolean withinLimit = isWithinBcryptByteLimit(rawPassword);
+				// Always run BCrypt once so >72-byte inputs stay constant-time with normal invalid credentials.
+				boolean matched = bcrypt.matches(withinLimit ? rawPassword : "", hash);
+				return withinLimit && matched;
 			}
 		};
+	}
+
+	private static boolean isWithinBcryptByteLimit(String rawPassword) {
+		return rawPassword != null
+			&& rawPassword.length() <= BCRYPT_MAX_PASSWORD_BYTES
+			&& rawPassword.getBytes(StandardCharsets.UTF_8).length <= BCRYPT_MAX_PASSWORD_BYTES;
 	}
 
 	/** Lets the bearer defaults set the status and WWW-Authenticate header, then adds an RFC 9457 body. */

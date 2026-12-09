@@ -21,6 +21,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import vn.edu.uet.cinema.TestcontainersConfiguration;
 import vn.edu.uet.cinema.business.auditorium.Auditorium;
 import vn.edu.uet.cinema.business.auditorium.AuditoriumService;
@@ -114,6 +115,7 @@ class AntiHoardingApiTest {
 		String customer = registerAndLoginCustomer();
 
 		String bookingId = JsonPath.read(mvc.perform(post("/api/bookings")
+				.with(remoteAddr("10.60.0.2"))
 				.header("Authorization", "Bearer " + customer)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -126,6 +128,7 @@ class AntiHoardingApiTest {
 			.andExpect(status().isNoContent());
 
 		mvc.perform(post("/api/bookings")
+				.with(remoteAddr("10.60.0.2"))
 				.header("Authorization", "Bearer " + customer)
 				.contentType(MediaType.APPLICATION_JSON)
 				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
@@ -133,6 +136,63 @@ class AntiHoardingApiTest {
 			.andExpect(status().isConflict())
 			.andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
 			.andExpect(jsonPath("$.detail", containsString("cooldown")));
+	}
+
+	@Test
+	void cancellingShowtimeFreesClientIpSlotsForAnotherShowtime() throws Exception {
+		UUID cinemaId = cinemas.create("AH Cancel Cinema " + UUID.randomUUID(), "Address").id();
+		Auditorium hall = auditoriums.create(cinemaId, "Hall", 1, 3, List.of(), List.of());
+		UUID movieId = movies.create("AH Cancel Film", "Synopsis", 90, "Drama", AgeRating.P,
+			LocalDate.parse("2026-09-01"), "poster").id();
+		UUID showtime1 = showtimes.create(movieId, hall.id(), Instant.now().plus(1, ChronoUnit.DAYS), 100_000).id();
+		UUID showtime2 = showtimes.create(movieId, hall.id(), Instant.now().plus(2, ChronoUnit.DAYS), 100_000).id();
+
+		String customer1 = registerAndLoginCustomer();
+		String customer2 = registerAndLoginCustomer();
+		String customer3 = registerAndLoginCustomer();
+		String admin = loginAdmin();
+		String clientIp = "10.60.0.1";
+
+		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
+				.header("Authorization", "Bearer " + customer1)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
+					.formatted(showtime1, hall.seats().get(0).id())))
+			.andExpect(status().isCreated());
+
+		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
+				.header("Authorization", "Bearer " + customer2)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
+					.formatted(showtime1, hall.seats().get(1).id())))
+			.andExpect(status().isCreated());
+
+		// Cap (2) reached for clientIp while showtime1 holds exist.
+		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
+				.header("Authorization", "Bearer " + customer3)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
+					.formatted(showtime2, hall.seats().get(0).id())))
+			.andExpect(status().isConflict())
+			.andExpect(jsonPath("$.detail", containsString("maximum concurrent active holds")));
+
+		// Admin cancels showtime1 -> Pending holds are deleted and IP slots are released immediately.
+		mvc.perform(post("/api/showtimes/" + showtime1 + "/cancellation")
+				.header("Authorization", "Bearer " + admin)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"reason\":\"EQUIPMENT_FAILURE\",\"note\":\"Projector failure\"}"))
+			.andExpect(status().isOk());
+
+		mvc.perform(post("/api/bookings")
+				.with(remoteAddr(clientIp))
+				.header("Authorization", "Bearer " + customer3)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"showtimeId\":\"%s\",\"seatIds\":[\"%s\"]}"
+					.formatted(showtime2, hall.seats().get(0).id())))
+			.andExpect(status().isCreated());
 	}
 
 	private String registerAndLoginCustomer() throws Exception {
@@ -156,5 +216,12 @@ class AntiHoardingApiTest {
 			.andExpect(status().isOk())
 			.andReturn().getResponse().getContentAsString();
 		return JsonPath.read(body, "$.accessToken");
+	}
+
+	private static RequestPostProcessor remoteAddr(String ip) {
+		return request -> {
+			request.setRemoteAddr(ip);
+			return request;
+		};
 	}
 }

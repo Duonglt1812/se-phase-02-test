@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import vn.edu.uet.cinema.business.NotFoundException;
 import vn.edu.uet.cinema.business.PageQuery;
 import vn.edu.uet.cinema.business.PageSlice;
@@ -27,6 +28,7 @@ public class AccountService {
 	/** Checked against when the email is unknown, so both failure paths cost one hash comparison. */
 	private final String dummyHash;
 	private final Map<UUID, CachedAccount> accountCache = new ConcurrentHashMap<>();
+	private final AtomicLong accountEpoch = new AtomicLong();
 
 	public AccountService(AccountRepository accounts, PasswordHasher passwordHasher) {
 		this.accounts = accounts;
@@ -42,7 +44,7 @@ public class AccountService {
 		}
 		Account saved = accounts.save(new Account(UUID.randomUUID(), normalizedEmail, passwordHasher.hash(password),
 			fullName.strip(), Role.CUSTOMER));
-		cacheAccount(saved);
+		writeThroughAccountCache(saved);
 		return saved;
 	}
 
@@ -59,13 +61,13 @@ public class AccountService {
 			if (admin.role() != Role.ADMIN) {
 				throw new IllegalStateException("Configured admin email belongs to a " + admin.role() + " account");
 			}
-			cacheAccount(admin);
+			writeThroughAccountCache(admin);
 			return;
 		}
 		try {
 			Account saved = accounts.save(new Account(UUID.randomUUID(), normalizedEmail, passwordHasher.hash(password),
 				"Administrator", Role.ADMIN));
-			cacheAccount(saved);
+			writeThroughAccountCache(saved);
 		} catch (EmailTakenException alreadyCreatedByAnotherInstance) {
 			// Several instances starting together: whoever inserts first wins, that's fine.
 		}
@@ -92,7 +94,7 @@ public class AccountService {
 				admin.id(), details, timestamp);
 			saved = accounts.save(admin, auditLog);
 		}
-		cacheAccount(saved);
+		writeThroughAccountCache(saved);
 		return saved;
 	}
 
@@ -107,7 +109,8 @@ public class AccountService {
 	 * {@link AuditAction#ADMIN_PASSWORD_CHANGED} entry in the same transaction.
 	 */
 	public Account changePassword(UUID accountId, String currentPassword, String newPassword, Instant now) {
-		Account account = get(accountId);
+		Account account = accounts.findById(accountId)
+			.orElseThrow(() -> new NotFoundException("Account not found"));
 		if (!passwordHasher.matches(currentPassword, account.passwordHash())) {
 			throw new InvalidCredentialsException("Invalid current password");
 		}
@@ -122,7 +125,7 @@ public class AccountService {
 		} else {
 			saved = accounts.update(updated);
 		}
-		cacheAccount(saved);
+		writeThroughAccountCache(saved);
 		return saved;
 	}
 
@@ -142,8 +145,9 @@ public class AccountService {
 		if (cached != null) {
 			return Optional.of(cached);
 		}
+		long epochBeforeRead = accountEpoch.get();
 		Optional<Account> loaded = accounts.findById(id);
-		loaded.ifPresent(this::cacheAccount);
+		loaded.ifPresent(account -> cacheAccountIfUnchanged(account, epochBeforeRead));
 		return loaded;
 	}
 
@@ -153,28 +157,42 @@ public class AccountService {
 		if (cached != null) {
 			return cached;
 		}
+		long epochBeforeRead = accountEpoch.get();
 		Account loaded = accounts.findById(id).orElseThrow(() -> new NotFoundException("Account not found"));
-		cacheAccount(loaded, now);
+		cacheAccountIfUnchanged(loaded, epochBeforeRead);
 		return loaded;
 	}
 
 	private Account getCached(UUID id, long nowNanos) {
 		CachedAccount cached = accountCache.get(id);
-		if (cached != null && nowNanos - cached.cachedAtNanos() < ACCOUNT_CACHE_TTL_NANOS) {
-			return cached.account();
+		if (cached != null) {
+			if (nowNanos - cached.cachedAtNanos() < ACCOUNT_CACHE_TTL_NANOS) {
+				return cached.account();
+			}
+			accountCache.remove(id, cached);
 		}
 		return null;
 	}
 
-	private void cacheAccount(Account account) {
-		cacheAccount(account, System.nanoTime());
-	}
-
-	private void cacheAccount(Account account, long nowNanos) {
+	private void writeThroughAccountCache(Account account) {
+		accountEpoch.incrementAndGet();
 		if (accountCache.size() >= MAX_ACCOUNT_CACHE_ENTRIES) {
 			accountCache.clear();
 		}
-		accountCache.put(account.id(), new CachedAccount(account, nowNanos));
+		accountCache.put(account.id(), new CachedAccount(account, System.nanoTime()));
+	}
+
+	private void cacheAccountIfUnchanged(Account account, long epochBeforeRead) {
+		if (accountEpoch.get() != epochBeforeRead) {
+			return;
+		}
+		if (accountCache.size() >= MAX_ACCOUNT_CACHE_ENTRIES) {
+			accountCache.clear();
+		}
+		CachedAccount entry = new CachedAccount(account, System.nanoTime());
+		if (accountCache.putIfAbsent(account.id(), entry) == null && accountEpoch.get() != epochBeforeRead) {
+			accountCache.remove(account.id(), entry);
+		}
 	}
 
 	private static String normalize(String email) {

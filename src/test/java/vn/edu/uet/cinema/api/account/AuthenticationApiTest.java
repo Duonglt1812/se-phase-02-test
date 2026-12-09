@@ -76,6 +76,13 @@ class AuthenticationApiTest {
 		String customer = token("dave@example.com", "password123");
 		String admin = token("admin@cinema.local", "admin12345");
 
+		mvc.perform(get("/actuator/health")).andExpect(status().isOk());
+		mvc.perform(get("/actuator/health").header("Authorization", "Bearer " + customer)).andExpect(status().isOk());
+		mvc.perform(get("/actuator")).andExpect(status().isUnauthorized());
+		mvc.perform(get("/actuator").header("Authorization", "Bearer " + customer))
+			.andExpect(status().isForbidden());
+		mvc.perform(get("/actuator").header("Authorization", "Bearer " + admin)).andExpect(status().isOk());
+
 		mvc.perform(get("/actuator/metrics").header("Authorization", "Bearer " + customer))
 			.andExpect(status().isForbidden());
 		mvc.perform(get("/actuator/metrics").header("Authorization", "Bearer " + admin)).andExpect(status().isOk());
