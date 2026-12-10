@@ -37,8 +37,31 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/repo zricethezav/gitleaks:v8.30.0
           git /repo --redact --no-banner
 
+  build-image:
+    name: Build application image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: se-phase-01:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          no-cache-filters: runtime
+      - name: Package image artifact
+        run: docker save se-phase-01:ci | gzip -1 > "${{ runner.temp }}/app-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-image
+          path: ${{ runner.temp }}/app-image.tar.gz
+          retention-days: 1
+
   vulnerabilities:
     name: Trivy (dependencies, Dockerfile, image)
+    needs: build-image
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -82,7 +105,12 @@ jobs:
           docker run --rm -v "$PWD":/src -v "${{ runner.temp }}/trivy-cache:/trivy-cache"
           aquasec/trivy:0.69.3 fs --quiet --cache-dir /trivy-cache --skip-db-update --skip-java-db-update
           --scanners vuln,misconfig,secret --severity CRITICAL,HIGH --exit-code 1 /src
-      - run: docker build -t se-phase-01:ci .
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-image
+          path: ${{ runner.temp }}
+      - name: Load application image
+        run: docker load -i "${{ runner.temp }}/app-image.tar.gz"
       - name: Image
         run: >
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
@@ -92,14 +120,23 @@ jobs:
 
   api:
     name: Newman and Schemathesis
+    needs: build-image
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-image
+          path: ${{ runner.temp }}
+      - name: Load application image
+        run: |
+          docker load -i "${{ runner.temp }}/app-image.tar.gz"
+          docker tag se-phase-01:ci ghcr.io/14m6d4/se-phase-01:latest
       - name: Start the stack
         run: |
           printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\nADMIN_EMAIL=admin@cinema.local\nADMIN_PASSWORD=%s\n' \
             "$(openssl rand -hex 16)" "$(openssl rand -base64 48 | tr -d '\n')" "$(openssl rand -hex 12)" > .env
-          docker compose up -d --build
+          docker compose up -d --no-build
           for i in $(seq 1 60); do curl -sf localhost:8080/actuator/health && break; sleep 3; done
       - name: Newman, booking flow
         run: |
@@ -149,18 +186,25 @@ jobs:
 
   load-smoke:
     name: Locust smoke (all five scenarios)
+    needs: build-image
     runs-on: ubuntu-latest
     env:
       COMPOSE: docker compose -f docker-compose.yml -f loadtest/locust/compose.kaggle-like.yml
       BASE_URL: http://localhost:18080
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-image
+          path: ${{ runner.temp }}
+      - name: Load application image
+        run: docker load -i "${{ runner.temp }}/app-image.tar.gz"
       - name: Start the Kaggle-like stack and seed it
         run: |
           printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\nADMIN_EMAIL=admin@cinema.local\nADMIN_PASSWORD=%s\n' \
             "$(openssl rand -hex 16)" "$(openssl rand -base64 48 | tr -d '\n')" "$(openssl rand -hex 12)" > .env
           export APP_CPUS="0-$(($(nproc) - 1))"
-          $COMPOSE up -d --build
+          APP_IMAGE=se-phase-01:ci $COMPOSE up -d --no-build
           for i in $(seq 1 60); do curl -sf localhost:18080/actuator/health && break; sleep 3; done
           $COMPOSE exec -T db psql -v ON_ERROR_STOP=1 -U cinema -d cinema -q < loadtest/seed.sql
       - run: pip install locust==2.47.0
