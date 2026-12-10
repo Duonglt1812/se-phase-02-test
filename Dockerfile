@@ -28,7 +28,7 @@ RUN for delay in 5 15 30 0; do \
     && mv target/cinema-*.jar app.jar \
     && java -Djarmode=tools -jar app.jar extract --layers --destination extracted
 
-FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70 AS runtime
 # Pick up Alpine security fixes released after the base image was built (DEP1: openssl, zlib). A cached layer
 # keeps the packages of the build that made it, so rebuild without cache (or rescan with Trivy) to pick up later ones.
 RUN apk upgrade --no-cache && addgroup -S app && adduser -S app -G app

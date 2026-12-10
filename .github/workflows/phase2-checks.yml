@@ -50,6 +50,7 @@ jobs:
           tags: se-phase-01:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          no-cache-filters: runtime
       - name: Package image artifact
         run: docker save se-phase-01:ci | gzip -1 > "${{ runner.temp }}/app-image.tar.gz"
       - uses: actions/upload-artifact@v4
