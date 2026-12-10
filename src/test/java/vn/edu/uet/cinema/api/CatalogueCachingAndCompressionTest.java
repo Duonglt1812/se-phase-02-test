@@ -193,6 +193,78 @@ class CatalogueCachingAndCompressionTest {
 		assertThat(wildcard.statusCode()).isEqualTo(304);
 	}
 
+	@Test
+	void preCompressedBrowseResponsesServeSingleGzipAndHonorDisabledAcceptEncoding() throws Exception {
+		List<vn.edu.uet.cinema.business.showtime.Showtime> manyShowtimes = IntStream.range(0, 20)
+			.mapToObj(i -> new vn.edu.uet.cinema.business.showtime.Showtime(
+				UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+				java.time.Instant.parse("2026-06-01T12:00:00Z").plusSeconds(i * 3600L),
+				java.time.Instant.parse("2026-06-01T14:15:00Z").plusSeconds(i * 3600L),
+				100_000L + i))
+			.toList();
+		when(showtimes.list(any(), any(), any(), any())).thenReturn(manyShowtimes);
+
+		HttpResponse<byte[]> gzipListRes = http.send(
+			HttpRequest.newBuilder(uri("/api/showtimes?date=2026-06-01"))
+				.header("Accept-Encoding", "gzip").GET().build(),
+			BodyHandlers.ofByteArray());
+		assertThat(gzipListRes.statusCode()).isEqualTo(200);
+		assertThat(gzipListRes.headers().firstValue("Content-Encoding")).contains("gzip");
+		assertThat(gzipListRes.headers().allValues("Vary"))
+			.anyMatch(v -> v.equalsIgnoreCase("Accept-Encoding"));
+		String listJson;
+		try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(gzipListRes.body()))) {
+			listJson = new String(gzip.readAllBytes(), StandardCharsets.UTF_8);
+		}
+		assertThat(listJson).contains(manyShowtimes.get(0).id().toString())
+			.contains(manyShowtimes.get(19).id().toString());
+
+		HttpResponse<String> plainListRes = http.send(
+			HttpRequest.newBuilder(uri("/api/showtimes?date=2026-06-01"))
+				.header("Accept-Encoding", "gzip;q=0").GET().build(),
+			BodyHandlers.ofString());
+		assertThat(plainListRes.statusCode()).isEqualTo(200);
+		assertThat(plainListRes.headers().firstValue("Content-Encoding")).isEmpty();
+		assertThat(plainListRes.headers().allValues("Vary"))
+			.anyMatch(v -> v.equalsIgnoreCase("Accept-Encoding"));
+		assertThat(plainListRes.body()).isEqualTo(listJson);
+
+		UUID showtimeId = UUID.randomUUID();
+		List<PricedSeat> pricedSeats = IntStream.range(0, 60)
+			.mapToObj(i -> new PricedSeat(
+				new Seat(UUID.randomUUID(), "A", i + 1, SeatType.STANDARD), 100_000L))
+			.toList();
+		when(showtimes.seatMapData(org.mockito.ArgumentMatchers.eq(showtimeId), any()))
+			.thenReturn(new vn.edu.uet.cinema.business.showtime.SeatMapData(
+				showtimeId, pricedSeats, java.util.Map.of()));
+
+		HttpResponse<byte[]> gzipSeatsRes = http.send(
+			HttpRequest.newBuilder(uri("/api/showtimes/" + showtimeId + "/seats"))
+				.header("Accept-Encoding", "gzip").GET().build(),
+			BodyHandlers.ofByteArray());
+		assertThat(gzipSeatsRes.statusCode()).isEqualTo(200);
+		assertThat(gzipSeatsRes.headers().firstValue("Content-Encoding")).contains("gzip");
+		assertThat(gzipSeatsRes.headers().allValues("Vary"))
+			.anyMatch(v -> v.equalsIgnoreCase("Accept-Encoding"));
+		assertThat(gzipSeatsRes.headers().firstValue("Cache-Control")).hasValueSatisfying(value ->
+			assertThat(value).contains("no-store").doesNotContain("public"));
+		assertThat(gzipSeatsRes.headers().firstValue("ETag")).isEmpty();
+		String seatsJson;
+		try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(gzipSeatsRes.body()))) {
+			seatsJson = new String(gzip.readAllBytes(), StandardCharsets.UTF_8);
+		}
+		assertThat(seatsJson).contains("A1").contains("A60");
+
+		HttpResponse<String> plainSeatsRes = http.send(
+			HttpRequest.newBuilder(uri("/api/showtimes/" + showtimeId + "/seats")).GET().build(),
+			BodyHandlers.ofString());
+		assertThat(plainSeatsRes.statusCode()).isEqualTo(200);
+		assertThat(plainSeatsRes.headers().firstValue("Content-Encoding")).isEmpty();
+		assertThat(plainSeatsRes.headers().allValues("Vary"))
+			.anyMatch(v -> v.equalsIgnoreCase("Accept-Encoding"));
+		assertThat(plainSeatsRes.body()).isEqualTo(seatsJson);
+	}
+
 	private URI uri(String path) {
 		return URI.create("http://localhost:" + port + path);
 	}

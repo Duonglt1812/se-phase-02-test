@@ -11,6 +11,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -18,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.zip.GZIPInputStream;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -210,6 +213,70 @@ class ShowtimeBrowseHotPathTest {
 		when(inventory.cancel(eq(showtimeId), any(), any()))
 			.thenReturn(new vn.edu.uet.cinema.business.showtime.inventory.CancelOutcome.Cancelled());
 		showtimeService.cancel(showtimeId, CancellationReason.EMERGENCY, null, Instant.now());
+	}
+
+	@Test
+	void listAndSeatMapHonorAcceptEncodingGzipNegotiation() throws Exception {
+		UUID movieId = UUID.randomUUID();
+		UUID auditoriumId = UUID.randomUUID();
+		Instant baseStart = Instant.parse("2026-07-01T10:00:00Z");
+		List<Showtime> manyShowtimes = new ArrayList<>();
+		for (int i = 0; i < 15; i++) {
+			manyShowtimes.add(new Showtime(UUID.randomUUID(), movieId, auditoriumId,
+				baseStart.plusSeconds(i * 3600L), baseStart.plusSeconds(i * 3600L + 7200L), 100_000L));
+		}
+		when(showtimeRepository.findByStartsAtBetween(any(), any(), eq(null), eq(null)))
+			.thenReturn(manyShowtimes);
+
+		MvcResult gzipList = mvc.perform(get("/api/showtimes").param("date", "2026-07-01")
+				.header(HttpHeaders.ACCEPT_ENCODING, "br, x-gzip;q=0.8"))
+			.andExpect(status().isOk())
+			.andExpect(header().string(HttpHeaders.CONTENT_ENCODING, "gzip"))
+			.andExpect(header().string(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING))
+			.andReturn();
+		String decodedList;
+		try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gzipList.getResponse().getContentAsByteArray()))) {
+			decodedList = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+		}
+		assertThat(decodedList).contains(manyShowtimes.get(0).id().toString());
+
+		mvc.perform(get("/api/showtimes").param("date", "2026-07-01")
+				.header(HttpHeaders.ACCEPT_ENCODING, "gzip;q=0"))
+			.andExpect(status().isOk())
+			.andExpect(header().doesNotExist(HttpHeaders.CONTENT_ENCODING))
+			.andExpect(header().string(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING))
+			.andExpect(content().string(decodedList));
+
+		UUID showtimeId = UUID.randomUUID();
+		UUID seatHallId = UUID.randomUUID();
+		List<Seat> seats = new ArrayList<>();
+		for (int i = 0; i < 15; i++) {
+			seats.add(new Seat(UUID.randomUUID(), "A", i + 1, SeatType.STANDARD));
+		}
+		when(showtimeRepository.findById(showtimeId)).thenReturn(Optional.of(
+			new Showtime(showtimeId, movieId, seatHallId, baseStart, baseStart.plusSeconds(7200), 100_000L)));
+		when(auditoriums.get(seatHallId)).thenReturn(
+			new Auditorium(seatHallId, UUID.randomUUID(), "Hall", 1, 15, seats));
+		when(inventory.statuses(eq(showtimeId), any())).thenReturn(Map.of());
+
+		MvcResult gzipSeats = mvc.perform(get("/api/showtimes/" + showtimeId + "/seats")
+				.header(HttpHeaders.ACCEPT_ENCODING, "gzip"))
+			.andExpect(status().isOk())
+			.andExpect(header().string(HttpHeaders.CONTENT_ENCODING, "gzip"))
+			.andExpect(header().string(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING))
+			.andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-cache, no-store, max-age=0, must-revalidate"))
+			.andReturn();
+		String decodedSeats;
+		try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gzipSeats.getResponse().getContentAsByteArray()))) {
+			decodedSeats = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+		}
+		assertThat(decodedSeats).isEqualTo(expectedSeatJson(seats, 100_000L, Map.of()));
+
+		mvc.perform(get("/api/showtimes/" + showtimeId + "/seats"))
+			.andExpect(status().isOk())
+			.andExpect(header().doesNotExist(HttpHeaders.CONTENT_ENCODING))
+			.andExpect(header().string(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING))
+			.andExpect(content().string(decodedSeats));
 	}
 
 	private String expectedSeatJson(List<Seat> seats, long basePrice, Map<UUID, SeatStatus> statuses) {

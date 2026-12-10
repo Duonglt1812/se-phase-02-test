@@ -1,9 +1,11 @@
 package vn.edu.uet.cinema.api.booking;
 
 import io.swagger.v3.oas.annotations.media.ArraySchema;
+import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -14,7 +16,11 @@ import jakarta.validation.constraints.NotNull;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -33,6 +39,8 @@ import vn.edu.uet.cinema.business.booking.BookingService;
 import vn.edu.uet.cinema.business.showtime.inventory.BookedSeat;
 import vn.edu.uet.cinema.business.showtime.inventory.Booking;
 import vn.edu.uet.cinema.business.showtime.inventory.BookingStatus;
+import vn.edu.uet.cinema.business.showtime.inventory.HoldOutcome;
+import vn.edu.uet.cinema.config.BookingMetrics;
 import vn.edu.uet.cinema.config.ClientIpResolver;
 import vn.edu.uet.cinema.config.OpenApiConfig;
 import vn.edu.uet.cinema.config.SecurityConfig;
@@ -42,9 +50,21 @@ import vn.edu.uet.cinema.config.SecurityConfig;
 class BookingController {
 
 	private final BookingService bookings;
+	private final BookingMetrics metrics;
 
 	BookingController(BookingService bookings) {
+		this(bookings, BookingMetrics.noop());
+	}
+
+	@Autowired
+	BookingController(BookingService bookings, ObjectProvider<BookingMetrics> metricsProvider) {
+		this(bookings, metricsProvider != null ? metricsProvider.getIfAvailable(BookingMetrics::noop)
+			: BookingMetrics.noop());
+	}
+
+	BookingController(BookingService bookings, BookingMetrics metrics) {
 		this.bookings = bookings;
+		this.metrics = metrics != null ? metrics : BookingMetrics.noop();
 	}
 
 	@PostMapping("/api/bookings")
@@ -52,14 +72,44 @@ class BookingController {
 		+ "non-cancelled showtime. Customers can have at most one live Pending booking; taken seats, cancelled/started "
 		+ "showtimes, or an existing hold cause 409. Duplicate IDs or seats outside its auditorium are 400; an unknown "
 		+ "showtime is 404. Requires CUSTOMER.")
+	@ApiResponse(responseCode = "201", description = "Created", content = @Content(mediaType = "*/*",
+		schema = @Schema(implementation = BookingResponse.class)))
 	@ResponseStatus(HttpStatus.CREATED)
 	@SecurityRequirement(name = OpenApiConfig.BEARER_AUTH)
-	BookingResponse book(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody BookingRequest request,
+	ResponseEntity<Object> book(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody BookingRequest request,
 		HttpServletRequest httpRequest) {
 		Instant now = Instant.now();
 		String clientKey = ClientIpResolver.resolve(httpRequest);
-		return BookingResponse.from(
-			bookings.book(customerId(jwt), request.showtimeId(), request.seatIds(), now, clientKey), now);
+		HoldOutcome outcome = bookings.tryBook(customerId(jwt), request.showtimeId(), request.seatIds(), now, clientKey);
+		return switch (outcome) {
+			case HoldOutcome.Held held ->
+				ResponseEntity.status(HttpStatus.CREATED).body(BookingResponse.from(held.booking(), now));
+			case HoldOutcome.SeatsTaken taken -> {
+				metrics.recordConflict("seats_taken");
+				ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+					"Seat already taken: " + taken.seatIds());
+				problem.setProperty("seatIds", taken.seatIds());
+				yield ResponseEntity.status(HttpStatus.CONFLICT)
+					.contentType(MediaType.APPLICATION_PROBLEM_JSON)
+					.body(problem);
+			}
+			case HoldOutcome.CustomerHasPending pending ->
+				conflictResponse("customer_has_pending", "Customer already has a Pending Booking"
+					+ (pending.bookingId() != null ? " " + pending.bookingId() : ""));
+			case HoldOutcome.Busy busy ->
+				conflictResponse("busy", "Seats are being booked by others right now, try again");
+			case HoldOutcome.ShowtimeCancelled cancelled ->
+				conflictResponse("showtime_cancelled", "Showtime is Cancelled");
+			case HoldOutcome.ShowtimeGone gone ->
+				conflictResponse("showtime_gone", "Showtime no longer exists");
+		};
+	}
+
+	private ResponseEntity<Object> conflictResponse(String reason, String detail) {
+		metrics.recordConflict(reason);
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+			.contentType(MediaType.APPLICATION_PROBLEM_JSON)
+			.body(ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, detail));
 	}
 
 	@GetMapping("/api/bookings")

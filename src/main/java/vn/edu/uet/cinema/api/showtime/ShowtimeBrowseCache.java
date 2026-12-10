@@ -1,16 +1,21 @@
 package vn.edu.uet.cinema.api.showtime;
 
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.GZIPOutputStream;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -32,6 +37,7 @@ final class ShowtimeBrowseCache {
 
 	private static final CacheControl SHOWTIME_LIST_CACHE = CacheControl.maxAge(60, TimeUnit.SECONDS).cachePublic();
 	private static final String SHOWTIME_LIST_CACHE_HEADER = SHOWTIME_LIST_CACHE.getHeaderValue();
+	private static final int GZIP_MIN_SIZE = 1024;
 	private static final int MAX_SERIALIZED_LIST_CACHE_ENTRIES = 1024;
 	private static final int MAX_SEAT_TEMPLATE_CACHE_ENTRIES = 4096;
 	private static final HttpHeaders JSON_HEADERS = readOnlyJsonHeaders();
@@ -44,6 +50,7 @@ final class ShowtimeBrowseCache {
 		List<Showtime> matches,
 		String etag,
 		ResponseEntity<byte[]> okResponse,
+		ResponseEntity<byte[]> gzipOkResponse,
 		ResponseEntity<byte[]> notModifiedResponse) {
 	}
 
@@ -71,10 +78,17 @@ final class ShowtimeBrowseCache {
 		if (matchesIfNoneMatch(request, entry.etag())) {
 			return entry.notModifiedResponse();
 		}
+		if (entry.gzipOkResponse() != null && acceptsGzip(request)) {
+			return entry.gzipOkResponse();
+		}
 		return entry.okResponse();
 	}
 
 	ResponseEntity<byte[]> renderSeatMap(SeatMapData data) {
+		return renderSeatMap(data, null);
+	}
+
+	ResponseEntity<byte[]> renderSeatMap(SeatMapData data, HttpServletRequest request) {
 		SeatMapTemplate template = seatTemplateCache.get(data.showtimeId());
 		if (template == null || template.pricedSeats() != data.pricedSeats()) {
 			template = SeatMapTemplate.from(data.pricedSeats(), jsonMapper);
@@ -83,7 +97,7 @@ final class ShowtimeBrowseCache {
 			}
 			seatTemplateCache.put(data.showtimeId(), template);
 		}
-		return template.render(data.statuses());
+		return template.render(data.statuses(), request);
 	}
 
 	ResponseEntity<byte[]> serializeFallbackSeatMap(List<SeatMapEntry> entries) {
@@ -105,22 +119,109 @@ final class ShowtimeBrowseCache {
 		}
 		byte[] bytes = jsonMapper.writeValueAsBytes(body);
 		String etag = computeWeakEtag(epoch, bytes);
+		boolean compressible = bytes.length >= GZIP_MIN_SIZE;
 
 		HttpHeaders okHeaders = new HttpHeaders();
 		okHeaders.setContentType(MediaType.APPLICATION_JSON);
 		okHeaders.setCacheControl(SHOWTIME_LIST_CACHE_HEADER);
 		okHeaders.setETag(etag);
+		if (compressible) {
+			okHeaders.add(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING);
+		}
 		ResponseEntity<byte[]> okResponse = new ResponseEntity<>(bytes, HttpHeaders.readOnlyHttpHeaders(okHeaders),
 			HttpStatus.OK);
+
+		ResponseEntity<byte[]> gzipOkResponse = null;
+		if (compressible) {
+			HttpHeaders gzipHeaders = new HttpHeaders();
+			gzipHeaders.setContentType(MediaType.APPLICATION_JSON);
+			gzipHeaders.setCacheControl(SHOWTIME_LIST_CACHE_HEADER);
+			gzipHeaders.setETag(etag);
+			gzipHeaders.set(HttpHeaders.CONTENT_ENCODING, "gzip");
+			gzipHeaders.add(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING);
+			gzipOkResponse = new ResponseEntity<>(gzip(bytes), HttpHeaders.readOnlyHttpHeaders(gzipHeaders),
+				HttpStatus.OK);
+		}
 
 		HttpHeaders notModifiedHeaders = new HttpHeaders();
 		notModifiedHeaders.setCacheControl(SHOWTIME_LIST_CACHE_HEADER);
 		notModifiedHeaders.setETag(etag);
+		if (compressible) {
+			notModifiedHeaders.add(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING);
+		}
 		ResponseEntity<byte[]> notModifiedResponse = ResponseEntity.status(HttpStatus.NOT_MODIFIED)
 			.headers(HttpHeaders.readOnlyHttpHeaders(notModifiedHeaders))
 			.build();
 
-		return new SerializedShowtimeList(epoch, matches, etag, okResponse, notModifiedResponse);
+		return new SerializedShowtimeList(epoch, matches, etag, okResponse, gzipOkResponse, notModifiedResponse);
+	}
+
+	static boolean acceptsGzip(HttpServletRequest request) {
+		if (request == null || request.getHeader(HttpHeaders.ACCEPT_ENCODING) == null) {
+			return false;
+		}
+		boolean enabled = false;
+		boolean disabled = false;
+		Enumeration<String> headers = request.getHeaders(HttpHeaders.ACCEPT_ENCODING);
+		while (headers != null && headers.hasMoreElements()) {
+			String header = headers.nextElement();
+			if (header == null || header.isBlank()) {
+				continue;
+			}
+			int start = 0;
+			int len = header.length();
+			while (start < len) {
+				int comma = header.indexOf(',', start);
+				int end = comma >= 0 ? comma : len;
+				String part = header.substring(start, end).trim();
+				start = end + 1;
+				if (part.isEmpty()) {
+					continue;
+				}
+				int semi = part.indexOf(';');
+				String coding = (semi >= 0 ? part.substring(0, semi) : part).trim().toLowerCase(Locale.ROOT);
+				if (!"gzip".equals(coding) && !"x-gzip".equals(coding)) {
+					continue;
+				}
+				double q = semi >= 0 ? parseQuality(part.substring(semi + 1)) : 1.0;
+				if (q <= 0.0) {
+					disabled = true;
+				} else {
+					enabled = true;
+				}
+			}
+		}
+		return enabled && !disabled;
+	}
+
+	private static double parseQuality(String params) {
+		int start = 0;
+		int len = params.length();
+		while (start < len) {
+			int semi = params.indexOf(';', start);
+			int end = semi >= 0 ? semi : len;
+			String param = params.substring(start, end).trim();
+			start = end + 1;
+			int eq = param.indexOf('=');
+			if (eq > 0 && "q".equalsIgnoreCase(param.substring(0, eq).trim())) {
+				try {
+					return Double.parseDouble(param.substring(eq + 1).trim());
+				} catch (NumberFormatException ignored) {
+					return 0.0;
+				}
+			}
+		}
+		return 1.0;
+	}
+
+	private static byte[] gzip(byte[] raw) {
+		ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(256, raw.length / 4));
+		try (GZIPOutputStream out = new GZIPOutputStream(baos)) {
+			out.write(raw);
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
+		}
+		return baos.toByteArray();
 	}
 
 	private static String computeWeakEtag(long epoch, byte[] payload) {
@@ -205,15 +306,18 @@ final class ShowtimeBrowseCache {
 		private final byte[][] suffixes;
 		private final int baseLength;
 		private final ResponseEntity<byte[]> allAvailableResponse;
+		private final ResponseEntity<byte[]> allAvailableGzipResponse;
 
 		private SeatMapTemplate(List<PricedSeat> pricedSeats, UUID[] seatIds, byte[][] prefixes, byte[][] suffixes,
-			int baseLength, ResponseEntity<byte[]> allAvailableResponse) {
+			int baseLength, ResponseEntity<byte[]> allAvailableResponse,
+			ResponseEntity<byte[]> allAvailableGzipResponse) {
 			this.pricedSeats = pricedSeats;
 			this.seatIds = seatIds;
 			this.prefixes = prefixes;
 			this.suffixes = suffixes;
 			this.baseLength = baseLength;
 			this.allAvailableResponse = allAvailableResponse;
+			this.allAvailableGzipResponse = allAvailableGzipResponse;
 		}
 
 		List<PricedSeat> pricedSeats() {
@@ -224,7 +328,7 @@ final class ShowtimeBrowseCache {
 			int count = pricedSeats.size();
 			if (count == 0) {
 				return new SeatMapTemplate(pricedSeats, new UUID[0], new byte[0][], new byte[0][], 0,
-					new ResponseEntity<>(EMPTY_ARRAY, JSON_HEADERS, HttpStatus.OK));
+					new ResponseEntity<>(EMPTY_ARRAY, JSON_HEADERS, HttpStatus.OK), null);
 			}
 			UUID[] ids = new UUID[count];
 			byte[][] prefixes = new byte[count][];
@@ -260,13 +364,33 @@ final class ShowtimeBrowseCache {
 				pos += suffixes[i].length;
 			}
 			allAvailable[pos] = ']';
-			return new SeatMapTemplate(pricedSeats, ids, prefixes, suffixes, staticLength,
-				new ResponseEntity<>(allAvailable, JSON_HEADERS, HttpStatus.OK));
+			ResponseEntity<byte[]> plainResponse;
+			ResponseEntity<byte[]> gzipResponse = null;
+			if (allAvailable.length >= GZIP_MIN_SIZE) {
+				HttpHeaders plainHeaders = new HttpHeaders();
+				plainHeaders.setContentType(MediaType.APPLICATION_JSON);
+				plainHeaders.add(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING);
+				plainResponse = new ResponseEntity<>(allAvailable, HttpHeaders.readOnlyHttpHeaders(plainHeaders),
+					HttpStatus.OK);
+
+				HttpHeaders gzipHeaders = new HttpHeaders();
+				gzipHeaders.setContentType(MediaType.APPLICATION_JSON);
+				gzipHeaders.set(HttpHeaders.CONTENT_ENCODING, "gzip");
+				gzipHeaders.add(HttpHeaders.VARY, HttpHeaders.ACCEPT_ENCODING);
+				gzipResponse = new ResponseEntity<>(gzip(allAvailable), HttpHeaders.readOnlyHttpHeaders(gzipHeaders),
+					HttpStatus.OK);
+			} else {
+				plainResponse = new ResponseEntity<>(allAvailable, JSON_HEADERS, HttpStatus.OK);
+			}
+			return new SeatMapTemplate(pricedSeats, ids, prefixes, suffixes, staticLength, plainResponse, gzipResponse);
 		}
 
-		ResponseEntity<byte[]> render(Map<UUID, SeatStatus> statuses) {
+		ResponseEntity<byte[]> render(Map<UUID, SeatStatus> statuses, HttpServletRequest request) {
 			int count = seatIds.length;
 			if (count == 0 || statuses == null || statuses.isEmpty()) {
+				if (allAvailableGzipResponse != null && acceptsGzip(request)) {
+					return allAvailableGzipResponse;
+				}
 				return allAvailableResponse;
 			}
 			byte[] statusCodes = new byte[count];
