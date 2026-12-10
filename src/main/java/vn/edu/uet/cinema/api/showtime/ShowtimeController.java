@@ -116,13 +116,14 @@ class ShowtimeController {
 	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = "*/*",
 		array = @ArraySchema(schema = @Schema(implementation = SeatMapResponse.class))))
 	ResponseEntity<byte[]> seats(
-		@Parameter(description = "Showtime UUID.", example = "550e8400-e29b-41d4-a716-446655440010") @PathVariable UUID id) {
+		@Parameter(description = "Showtime UUID.", example = "550e8400-e29b-41d4-a716-446655440010") @PathVariable UUID id,
+		HttpServletRequest request) {
 		Instant now = Instant.now();
 		SeatMapData data = showtimes.seatMapData(id, now);
 		if (data == null) {
 			return browseCache.serializeFallbackSeatMap(showtimes.seatMap(id, now));
 		}
-		return browseCache.renderSeatMap(data);
+		return browseCache.renderSeatMap(data, request);
 	}
 
 	@PostMapping("/api/showtimes/{id}/cancellation")

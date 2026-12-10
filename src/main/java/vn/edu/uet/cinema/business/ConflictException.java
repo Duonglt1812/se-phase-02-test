@@ -6,4 +6,10 @@ public class ConflictException extends RuntimeException {
 	public ConflictException(String message) {
 		super(message);
 	}
+
+	/** Expected business conflicts (HTTP 409) never inspect or log stack traces on the hot path. */
+	@Override
+	public Throwable fillInStackTrace() {
+		return this;
+	}
 }
