@@ -16,14 +16,15 @@ export const MAX_VUS = 2000;
 export const LOAD = { tags: { phase: 'load' } };
 
 // Constant arrival rate: throughput is set by the target, not by how fast responses come back.
-// Preallocating about a second of iterations keeps k6 from dropping arrivals while it creates VUs.
-export function arrivalRate(maxVUs = MAX_VUS) {
+// Preallocating about a second of iterations keeps k6 from dropping arrivals while it creates VUs,
+// while an optional cap prevents fast read scenarios from bursting >1,000 cold TCP handshakes at t=0.
+export function arrivalRate(maxVUs = MAX_VUS, maxPreAllocatedVUs = maxVUs) {
 	return {
 		executor: 'constant-arrival-rate',
 		rate: RATE,
 		timeUnit: '1s',
 		duration: DURATION,
-		preAllocatedVUs: Math.min(maxVUs, Math.max(50, RATE)),
+		preAllocatedVUs: Math.min(maxVUs, maxPreAllocatedVUs, Math.max(50, RATE)),
 		maxVUs,
 	};
 }

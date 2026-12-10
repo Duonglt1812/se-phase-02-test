@@ -2,12 +2,14 @@
 // No login: both endpoints are public, so no BCrypt is paid anywhere in the run.
 import http from 'k6/http';
 import { check } from 'k6';
-import { LOAD, arrivalRate, handleSummary, summaryOptions } from './lib/summary.js';
+import { LOAD, MAX_VUS, arrivalRate, handleSummary, summaryOptions } from './lib/summary.js';
 
 export { handleSummary };
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
 const EXPECTED_SEAT_COUNT = 120;
+// Cap preAllocatedVUs so fast cached browse reads avoid bursting 1,200+ cold TCP connections at t=0.
+const MAX_PREALLOCATED_VUS = 256;
 
 // Discard bodies in Go and fix tag names so the hot path avoids Goja JSON parsing,
 // body string allocation, and per-UUID time-series cardinality.
@@ -18,7 +20,7 @@ const SEATS_CHECK = { 'seats status is 200': (r) => r.status === 200 };
 
 export const options = {
 	...summaryOptions,
-	scenarios: { browse: arrivalRate() },
+	scenarios: { browse: arrivalRate(MAX_VUS, MAX_PREALLOCATED_VUS) },
 };
 
 // Today's date in the Vietnam timezone, as the API expects it (`?date=` is
