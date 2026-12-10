@@ -135,12 +135,13 @@ def test_account_vu_allocation():
 import assert from 'node:assert/strict';
 const loadAccount = new Function('__ENV', 'savedTokens', 'http',
 """ + json.dumps(source + "\nreturn { options, setup };") + """);
-for (const [rate, tokenCount, preAllocated, maxVUs] of [
-	[20, 2000, 50, 2000],
-	[800, 2000, 800, 2000],
-	[2400, 2000, 2000, 2000],
-	[3200, 2500, 2000, 2000],
-	[3200, 750, 750, 750],
+for (const [rate, tokenCount, preAllocated, maxVUs, warmCount] of [
+	[20, 2000, 50, 2000, 50],
+	[800, 2000, 256, 2000, 800],
+	[2400, 2000, 256, 2000, 2000],
+	[3200, 2500, 256, 2000, 2000],
+	[3200, 750, 256, 750, 750],
+	[100, 120, 100, 120, 100],
 ]) {
 	const tokens = Array.from({ length: tokenCount }, (_, i) => String(i));
 	const warmed = [];
@@ -152,7 +153,29 @@ for (const [rate, tokenCount, preAllocated, maxVUs] of [
 	assert.equal(options.scenarios.account.preAllocatedVUs, preAllocated);
 	assert.equal(options.scenarios.account.maxVUs, maxVUs);
 	setup();
-	assert.deepEqual(warmed, tokens.slice(0, preAllocated).map((token) => 'Bearer ' + token));
+	assert.deepEqual(warmed, tokens.slice(0, warmCount).map((token) => 'Bearer ' + token));
+}
+""")
+
+
+def test_browse_vu_allocation():
+    summary = (ROOT / "loadtest/k6/lib/summary.js").read_text()
+    browse = (ROOT / "loadtest/k6/browse.js").read_text()
+    source = re.sub(r"^(?:import .*|export \{ handleSummary \};)$", "", summary + browse, flags=re.MULTILINE)
+    source = source.replace("export default function", "function browseIteration").replace("export ", "")
+    node("""
+import assert from 'node:assert/strict';
+const loadBrowse = new Function('__ENV', 'http',
+""" + json.dumps(source + "\nreturn { options };") + """);
+for (const [rate, preAllocated, maxVUs] of [
+	[20, 50, 2000],
+	[200, 200, 2000],
+	[800, 256, 2000],
+	[1600, 256, 2000],
+]) {
+	const { options } = loadBrowse({ RATE: String(rate) }, {});
+	assert.equal(options.scenarios.browse.preAllocatedVUs, preAllocated);
+	assert.equal(options.scenarios.browse.maxVUs, maxVUs);
 }
 """)
 
@@ -251,6 +274,7 @@ def test_browse_setup():
 import assert from 'node:assert/strict';
 const __ENV = {};
 const LOAD = { tags: { phase: 'load' } };
+const MAX_VUS = 2000;
 const summaryOptions = { thresholds: {} };
 function arrivalRate() { return {}; }
 function handleSummary() { return {}; }
@@ -882,6 +906,7 @@ if __name__ == "__main__":
     test_charts()
     test_seat_slots()
     test_account_vu_allocation()
+    test_browse_vu_allocation()
     test_book_slot_metric()
     test_conflicts()
     test_browse_setup()
