@@ -8,9 +8,13 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.SqlTypeValue;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -75,23 +79,48 @@ class UniqueClaim implements Claim {
 		cross join unnest(cast(? as uuid[]), cast(? as bigint[])) as s(seat_id, price)
 		""";
 
-	private static final String FIND_LIVE_PENDING_ID_SQL = """
-		select b.id from booking b
-		where b.customer_id = ? and b.status = 'PENDING' and b.expires_at > ?
+	private static final String FIND_PENDING_CONFLICT_SQL = """
+		select b.id, (b.expires_at > ?) as live
+		from booking b
+		where b.customer_id = ? and b.status = 'PENDING'
 		limit 1
 		""";
 
-	private static final String FIND_TAKEN_SEATS_SQL = """
-		select s.seat_id from booked_seat s join booking b on b.id = s.booking_id
+	private static final String FIND_SEATS_CONFLICT_SQL = """
+		select s.seat_id,
+		       (b.status in ('CONFIRMED', 'REFUNDED') or (b.status = 'PENDING' and b.expires_at > ?)) as live
+		from booked_seat s
+		join booking b on b.id = s.booking_id
+		where s.showtime_id = ? and s.seat_id = any (?)
+		""";
+
+	private static final String PRE_CHECK_SQL = """
+		select 'SHOWTIME' as kind, cast(null as uuid) as ref_id, status as info
+		from showtime
+		where id = ?
+		union all
+		select 'PENDING' as kind, id as ref_id, cast(null as varchar) as info
+		from booking
+		where customer_id = ? and status = 'PENDING' and expires_at > ?
+		union all
+		select 'SEAT' as kind, s.seat_id as ref_id, cast(null as varchar) as info
+		from booked_seat s
+		join booking b on b.id = s.booking_id
 		where s.showtime_id = ? and s.seat_id = any (?)
 		  and (b.status in ('CONFIRMED', 'REFUNDED') or (b.status = 'PENDING' and b.expires_at > ?))
 		""";
+
+	static final long DEFAULT_CONTENTION_WINDOW_NANOS = 3_000_000_000L;
+	private static final int MAX_HOT_SHOWTIMES = 4096;
 
 	private final BookingEntityRepository jpa;
 	private final TransactionOperations transaction;
 	private final BookingMetrics metrics;
 	private final String strategy;
 	private final JdbcClient jdbc;
+	private final LongSupplier nanoTimeSource;
+	private final long contentionWindowNanos;
+	private final ConcurrentHashMap<UUID, Long> hotShowtimes = new ConcurrentHashMap<>();
 
 	UniqueClaim(BookingEntityRepository jpa, TransactionOperations transaction) {
 		this(jpa, transaction, BookingMetrics.noop(), "unique", null);
@@ -103,11 +132,18 @@ class UniqueClaim implements Claim {
 
 	UniqueClaim(BookingEntityRepository jpa, TransactionOperations transaction, BookingMetrics metrics, String strategy,
 		JdbcClient jdbc) {
+		this(jpa, transaction, metrics, strategy, jdbc, System::nanoTime, DEFAULT_CONTENTION_WINDOW_NANOS);
+	}
+
+	UniqueClaim(BookingEntityRepository jpa, TransactionOperations transaction, BookingMetrics metrics, String strategy,
+		JdbcClient jdbc, LongSupplier nanoTimeSource, long contentionWindowNanos) {
 		this.jpa = jpa;
 		this.transaction = transaction;
 		this.metrics = metrics != null ? metrics : BookingMetrics.noop();
 		this.strategy = strategy;
 		this.jdbc = jdbc;
+		this.nanoTimeSource = Objects.requireNonNull(nanoTimeSource, "nanoTimeSource must not be null");
+		this.contentionWindowNanos = contentionWindowNanos;
 	}
 
 	@Override
@@ -138,6 +174,13 @@ class UniqueClaim implements Claim {
 		OffsetDateTime nowOffset = OffsetDateTime.ofInstant(now.truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC);
 		OffsetDateTime createdOffset = OffsetDateTime.ofInstant(createdAt, ZoneOffset.UTC);
 		OffsetDateTime expiresOffset = OffsetDateTime.ofInstant(expiresAt, ZoneOffset.UTC);
+
+		if (isHotShowtime(booking.showtimeId())) {
+			HoldOutcome preChecked = preCheckJdbc(booking, requestedSeatIds, seatIdArray, nowOffset);
+			if (preChecked != null) {
+				return preChecked;
+			}
+		}
 
 		return holdWithJdbcFastPath(booking, sortedSeats, requestedSeatIds, seatIdArray, priceArray,
 			createdAt, expiresAt, nowOffset, createdOffset, expiresOffset);
@@ -180,6 +223,7 @@ class UniqueClaim implements Claim {
 					booking.status(), createdAt, expiresAt, sortedSeats));
 			});
 			if (bodyEnd[0] > 0 && !rollbackOnly[0]) {
+				hotShowtimes.remove(booking.showtimeId());
 				metrics.recordCommit("hold", strategy, System.nanoTime() - bodyEnd[0]);
 			}
 			return outcome;
@@ -239,6 +283,7 @@ class UniqueClaim implements Claim {
 				return new HoldOutcome.Held(saved);
 			});
 			if (bodyEnd[0] > 0 && !rollbackOnly[0]) {
+				hotShowtimes.remove(booking.showtimeId());
 				metrics.recordCommit("hold", strategy, System.nanoTime() - bodyEnd[0]);
 			}
 			return outcome;
@@ -253,40 +298,143 @@ class UniqueClaim implements Claim {
 		Instant createdAt, Instant expiresAt, OffsetDateTime nowOffset, OffsetDateTime createdOffset,
 		OffsetDateTime expiresOffset, boolean allowFallback) {
 		if (hasConstraint(e, "uq_booking_customer_pending")) {
-			UUID pendingId = metrics.timeDbQuery("hold", "conflict_lookup", strategy, () ->
-				jdbc.sql(FIND_LIVE_PENDING_ID_SQL)
-					.param(1, booking.customerId())
-					.param(2, nowOffset)
-					.query(UUID.class)
+			PendingConflict conflict = metrics.timeDbQuery("hold", "conflict_lookup", strategy, () ->
+				jdbc.sql(FIND_PENDING_CONFLICT_SQL)
+					.param(1, nowOffset)
+					.param(2, booking.customerId())
+					.query((rs, rowNum) -> new PendingConflict(rs.getObject("id", UUID.class), rs.getBoolean("live")))
 					.optional()
 					.orElse(null));
-			if (pendingId == null && allowFallback) {
-				return holdWithJdbcFallbackCleanup(booking, sortedSeats, requestedSeatIds, seatIdArray, priceArray,
-					createdAt, expiresAt, nowOffset, createdOffset, expiresOffset);
+			if (conflict == null) {
+				// Customer concurrently abandoned their own hold before the lookup ran.
+				return new HoldOutcome.Busy();
 			}
-			return new HoldOutcome.CustomerHasPending(pendingId);
-		}
-		if (hasConstraint(e, "uq_booked_seat_showtime_seat")) {
-			Set<UUID> taken = Set.copyOf(metrics.timeDbQuery("hold", "conflict_lookup", strategy, () ->
-				jdbc.sql(FIND_TAKEN_SEATS_SQL)
-					.param(1, booking.showtimeId())
-					.param(2, sqlArray("uuid", seatIdArray))
-					.param(3, nowOffset)
-					.query(UUID.class)
-					.list()));
-			if (taken.isEmpty()) {
+			if (!conflict.live()) {
 				if (allowFallback) {
 					return holdWithJdbcFallbackCleanup(booking, sortedSeats, requestedSeatIds, seatIdArray, priceArray,
 						createdAt, expiresAt, nowOffset, createdOffset, expiresOffset);
 				}
 				return new HoldOutcome.Busy();
 			}
-			return new HoldOutcome.SeatsTaken(requestedSeatIds.stream().filter(taken::contains).toList());
+			markHotShowtime(booking.showtimeId());
+			return new HoldOutcome.CustomerHasPending(conflict.bookingId());
+		}
+		if (hasConstraint(e, "uq_booked_seat_showtime_seat")) {
+			SeatConflict conflict = metrics.timeDbQuery("hold", "conflict_lookup", strategy, () ->
+				jdbc.sql(FIND_SEATS_CONFLICT_SQL)
+					.param(1, nowOffset)
+					.param(2, booking.showtimeId())
+					.param(3, sqlArray("uuid", seatIdArray))
+					.query(rs -> {
+						Set<UUID> liveSeats = null;
+						boolean hasLapsed = false;
+						while (rs.next()) {
+							UUID seatId = rs.getObject("seat_id", UUID.class);
+							if (rs.getBoolean("live")) {
+								if (liveSeats == null) {
+									liveSeats = new HashSet<>();
+								}
+								liveSeats.add(seatId);
+							} else {
+								hasLapsed = true;
+							}
+						}
+						return new SeatConflict(liveSeats != null ? liveSeats : Set.of(), hasLapsed);
+					}));
+			if (!conflict.liveSeats().isEmpty()) {
+				markHotShowtime(booking.showtimeId());
+				return new HoldOutcome.SeatsTaken(
+					requestedSeatIds.stream().filter(conflict.liveSeats()::contains).toList());
+			}
+			if (conflict.hasLapsed()) {
+				if (allowFallback) {
+					return holdWithJdbcFallbackCleanup(booking, sortedSeats, requestedSeatIds, seatIdArray, priceArray,
+						createdAt, expiresAt, nowOffset, createdOffset, expiresOffset);
+				}
+				return new HoldOutcome.Busy();
+			}
+			// Winner abandoned before conflict lookup ran; no lapsed hold exists, so skip fallback write tx.
+			return new HoldOutcome.SeatsTaken(List.of());
 		}
 		if (hasConstraint(e, "fk_booking_showtime")) {
 			return new HoldOutcome.ShowtimeGone();
 		}
 		throw e;
+	}
+
+	private HoldOutcome preCheckJdbc(Booking booking, List<UUID> requestedSeatIds, UUID[] seatIdArray,
+		OffsetDateTime nowOffset) {
+		PreCheckResult result = metrics.timeDbQuery("hold", "pre_check", strategy, () ->
+			jdbc.sql(PRE_CHECK_SQL)
+				.param(1, booking.showtimeId())
+				.param(2, booking.customerId())
+				.param(3, nowOffset)
+				.param(4, booking.showtimeId())
+				.param(5, sqlArray("uuid", seatIdArray))
+				.param(6, nowOffset)
+				.query(rs -> {
+					String showtimeStatus = null;
+					UUID pendingId = null;
+					Set<UUID> takenSeats = null;
+					while (rs.next()) {
+						String kind = rs.getString("kind");
+						if ("SHOWTIME".equals(kind)) {
+							showtimeStatus = rs.getString("info");
+						} else if ("PENDING".equals(kind)) {
+							pendingId = rs.getObject("ref_id", UUID.class);
+						} else if ("SEAT".equals(kind)) {
+							if (takenSeats == null) {
+								takenSeats = new HashSet<>();
+							}
+							takenSeats.add(rs.getObject("ref_id", UUID.class));
+						}
+					}
+					return new PreCheckResult(showtimeStatus, pendingId, takenSeats != null ? takenSeats : Set.of());
+				}));
+		if (result.showtimeStatus() == null) {
+			hotShowtimes.remove(booking.showtimeId());
+			return new HoldOutcome.ShowtimeGone();
+		}
+		if ("CANCELLED".equals(result.showtimeStatus())) {
+			hotShowtimes.remove(booking.showtimeId());
+			return new HoldOutcome.ShowtimeCancelled();
+		}
+		if (result.pendingId() != null) {
+			return new HoldOutcome.CustomerHasPending(result.pendingId());
+		}
+		if (!result.takenSeats().isEmpty()) {
+			return new HoldOutcome.SeatsTaken(
+				requestedSeatIds.stream().filter(result.takenSeats()::contains).toList());
+		}
+		return null;
+	}
+
+	boolean isHotShowtime(UUID showtimeId) {
+		Long untilNanos = hotShowtimes.get(showtimeId);
+		if (untilNanos == null) {
+			return false;
+		}
+		if (nanoTimeSource.getAsLong() - untilNanos < 0) {
+			return true;
+		}
+		hotShowtimes.remove(showtimeId, untilNanos);
+		return false;
+	}
+
+	private void markHotShowtime(UUID showtimeId) {
+		if (hotShowtimes.size() >= MAX_HOT_SHOWTIMES) {
+			hotShowtimes.clear();
+		}
+		hotShowtimes.put(showtimeId, nanoTimeSource.getAsLong() + contentionWindowNanos);
+	}
+
+	private record PendingConflict(UUID bookingId, boolean live) {
+	}
+
+	private record SeatConflict(Set<UUID> liveSeats, boolean hasLapsed) {
+	}
+
+	private record PreCheckResult(String showtimeStatus, UUID pendingId, Set<UUID> takenSeats) {
 	}
 
 	private HoldOutcome holdWithJpa(Booking booking, Instant now, List<UUID> requestedSeatIds) {
