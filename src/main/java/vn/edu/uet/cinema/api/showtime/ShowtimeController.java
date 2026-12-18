@@ -22,6 +22,7 @@ import java.util.UUID;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -80,10 +81,10 @@ class ShowtimeController {
 			request.startsAt().toInstant(), request.basePrice(), Instant.now()));
 	}
 
-	@GetMapping("/api/showtimes")
+	@GetMapping(value = "/api/showtimes", produces = MediaType.APPLICATION_JSON_VALUE)
 	@Operation(summary = "List showtimes for a date", description = "Returns non-cancelled showtimes starting on the given "
 		+ "Vietnam local calendar date. The date is required; cinemaId and movieId optionally filter the results. This read is public.")
-	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = "*/*",
+	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE,
 		array = @ArraySchema(schema = @Schema(implementation = ShowtimeResponse.class))))
 	ResponseEntity<byte[]> list(
 		@Parameter(description = "Required Vietnam local date, interpreted from 00:00 to 24:00.", example = "2026-05-01")
@@ -110,10 +111,10 @@ class ShowtimeController {
 		return ShowtimeResponse.from(showtimes.get(id));
 	}
 
-	@GetMapping("/api/showtimes/{id}/seats")
+	@GetMapping(value = "/api/showtimes/{id}/seats", produces = MediaType.APPLICATION_JSON_VALUE)
 	@Operation(summary = "Get a showtime's seat map", description = "Returns every seat with its current availability and "
 		+ "calculated VND price. An unknown showtime returns 404; a cancelled showtime returns 409. This read is public.")
-	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = "*/*",
+	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE,
 		array = @ArraySchema(schema = @Schema(implementation = SeatMapResponse.class))))
 	ResponseEntity<byte[]> seats(
 		@Parameter(description = "Showtime UUID.", example = "550e8400-e29b-41d4-a716-446655440010") @PathVariable UUID id,

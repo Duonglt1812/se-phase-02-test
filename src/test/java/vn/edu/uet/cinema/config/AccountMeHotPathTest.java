@@ -97,6 +97,11 @@ class AccountMeHotPathTest {
 		// Both calls must share the in-memory AccountService cache without a second repository lookup.
 		verify(accountRepository, times(1)).findById(userId);
 
+		// Unsupported Accept media type returns 406 Not Acceptable.
+		mvc.perform(get("/api/me").header("Authorization", "Bearer " + token)
+				.accept(MediaType.APPLICATION_XML))
+			.andExpect(status().isNotAcceptable());
+
 		// Logging out revokes the previously cached JWT immediately.
 		mvc.perform(post("/api/auth/logout").header("Authorization", "Bearer " + token))
 			.andExpect(status().isNoContent());

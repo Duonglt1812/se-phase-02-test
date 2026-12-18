@@ -1,5 +1,6 @@
 package vn.edu.uet.cinema.business.showtime;
 
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -82,7 +83,12 @@ public class ShowtimeService {
 		}
 		int durationMinutes = movies.get(movieId).durationMinutes();
 		auditoriums.get(auditoriumId);
-		Instant endsAt = startsAt.plusSeconds(((long) durationMinutes + 15) * 60);
+		Instant endsAt;
+		try {
+			endsAt = startsAt.plusSeconds(((long) durationMinutes + 15) * 60);
+		} catch (DateTimeException e) {
+			throw new InvalidShowtimeException("Showtime start time is out of supported range");
+		}
 		if (showtimes.existsOverlapping(auditoriumId, startsAt, endsAt)) {
 			throw new ConflictException("Auditorium has an overlapping Showtime");
 		}

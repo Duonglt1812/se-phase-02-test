@@ -67,21 +67,21 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MovieResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -122,15 +122,12 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MovieResponse"
                 }
               }
             }
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -140,6 +137,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -175,12 +175,6 @@
           "204": {
             "description": "No Content"
           },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -189,6 +183,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -226,21 +226,21 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CinemaResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -281,15 +281,12 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CinemaResponse"
                 }
               }
             }
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -299,6 +296,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -334,12 +334,6 @@
           "204": {
             "description": "No Content"
           },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -348,6 +342,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -406,13 +406,48 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "ETag": {
+                "description": "Weak ETag for the showtime list.",
+                "schema": {
+                  "type": "string",
+                  "example": "W/\"st-0-1a2b3c4d\""
+                }
+              },
+              "Cache-Control": {
+                "description": "Public cache directive.",
+                "schema": {
+                  "type": "string",
+                  "example": "max-age=60, public"
+                }
+              }
+            },
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
                     "$ref": "#/components/schemas/ShowtimeResponse"
                   }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified - client If-None-Match matches the current showtime list.",
+            "headers": {
+              "ETag": {
+                "description": "Weak ETag for the showtime list.",
+                "schema": {
+                  "type": "string",
+                  "example": "W/\"st-0-1a2b3c4d\""
+                }
+              },
+              "Cache-Control": {
+                "description": "Public cache directive.",
+                "schema": {
+                  "type": "string",
+                  "example": "max-age=60, public"
                 }
               }
             }
@@ -449,18 +484,12 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ShowtimeResponse"
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -470,6 +499,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -517,18 +552,12 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ShowtimeResponse"
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -538,6 +567,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -589,8 +624,42 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "X-Total-Count": {
+                "description": "Total matching items across all pages.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "example": 42
+                }
+              },
+              "X-Page": {
+                "description": "Zero-based page index returned.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 0
+                }
+              },
+              "X-Page-Size": {
+                "description": "Maximum number of items per page.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 20
+                }
+              },
+              "X-Total-Pages": {
+                "description": "Total number of pages for the requested size.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 3
+                }
+              }
+            },
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -632,21 +701,21 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MovieResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -681,14 +750,14 @@
           "204": {
             "description": "No Content"
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -740,8 +809,42 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "X-Total-Count": {
+                "description": "Total matching items across all pages.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "example": 42
+                }
+              },
+              "X-Page": {
+                "description": "Zero-based page index returned.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 0
+                }
+              },
+              "X-Page-Size": {
+                "description": "Maximum number of items per page.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 20
+                }
+              },
+              "X-Total-Pages": {
+                "description": "Total number of pages for the requested size.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 3
+                }
+              }
+            },
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -783,21 +886,21 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CinemaResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -835,7 +938,7 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -845,14 +948,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -893,18 +996,12 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AuditoriumResponse"
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -914,6 +1011,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -965,8 +1068,42 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "X-Total-Count": {
+                "description": "Total matching items across all pages.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "example": 42
+                }
+              },
+              "X-Page": {
+                "description": "Zero-based page index returned.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 0
+                }
+              },
+              "X-Page-Size": {
+                "description": "Maximum number of items per page.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 20
+                }
+              },
+              "X-Total-Pages": {
+                "description": "Total number of pages for the requested size.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 3
+                }
+              }
+            },
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -976,14 +1113,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1016,18 +1153,12 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BookingResponse"
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -1037,6 +1168,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1086,18 +1223,12 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BookingResponse"
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -1107,6 +1238,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1168,18 +1305,18 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AccountResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1209,7 +1346,7 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TokenResponse"
                 }
@@ -1288,7 +1425,7 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TokenResponse"
                 }
@@ -1346,8 +1483,42 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "X-Total-Count": {
+                "description": "Total matching items across all pages.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "example": 42
+                }
+              },
+              "X-Page": {
+                "description": "Zero-based page index returned.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 0
+                }
+              },
+              "X-Page-Size": {
+                "description": "Maximum number of items per page.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 20
+                }
+              },
+              "X-Total-Pages": {
+                "description": "Total number of pages for the requested size.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 3
+                }
+              }
+            },
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -1357,14 +1528,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1397,15 +1568,12 @@
           "201": {
             "description": "Created",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AccountResponse"
                 }
               }
             }
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1415,6 +1583,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1452,21 +1623,21 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ShowtimeResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1497,12 +1668,6 @@
           "204": {
             "description": "No Content"
           },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -1511,6 +1676,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1548,7 +1719,7 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -1588,7 +1759,7 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AccountResponse"
                 }
@@ -1637,15 +1808,12 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BookingResponse"
                 }
               }
             }
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -1655,6 +1823,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1690,12 +1861,6 @@
           "204": {
             "description": "No Content"
           },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -1704,6 +1869,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1741,21 +1912,21 @@
           "200": {
             "description": "OK",
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AuditoriumResponse"
                 }
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1786,12 +1957,6 @@
           "204": {
             "description": "No Content"
           },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -1800,6 +1965,12 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1915,8 +2086,42 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "X-Total-Count": {
+                "description": "Total matching items across all pages.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "example": 42
+                }
+              },
+              "X-Page": {
+                "description": "Zero-based page index returned.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 0
+                }
+              },
+              "X-Page-Size": {
+                "description": "Maximum number of items per page.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 20
+                }
+              },
+              "X-Total-Pages": {
+                "description": "Total number of pages for the requested size.",
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "example": 3
+                }
+              }
+            },
             "content": {
-              "*/*": {
+              "application/json": {
                 "schema": {
                   "type": "array",
                   "items": {
@@ -1926,14 +2131,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -2163,7 +2368,10 @@
             "example": "EQUIPMENT_FAILURE"
           },
           "note": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Cancellation note, if supplied.",
             "example": "Projector failure"
           }
@@ -2218,7 +2426,14 @@
             "example": "SCHEDULED"
           },
           "cancellation": {
-            "$ref": "#/components/schemas/CancellationResponse",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CancellationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "Cancellation details; null unless cancelled."
           }
         }
@@ -2850,21 +3065,6 @@
               "$ref": "#/components/schemas/ValidationProblem"
             },
             "examples": {
-              "invalidCancellationReason": {
-                "summary": "Unknown cancellation reason",
-                "value": {
-                  "type": "about:blank",
-                  "title": "Bad Request",
-                  "status": 400,
-                  "detail": "Request body contains an invalid value.",
-                  "errors": [
-                    {
-                      "field": "reason",
-                      "message": "Allowed values are [EQUIPMENT_FAILURE, POWER_OUTAGE, EMERGENCY, OTHER]."
-                    }
-                  ]
-                }
-              },
               "cancellationNote": {
                 "summary": "Cancellation note too long",
                 "value": {
@@ -2984,6 +3184,21 @@
                     }
                   ]
                 }
+              },
+              "invalidCancellationReason": {
+                "summary": "Unknown cancellation reason",
+                "value": {
+                  "type": "about:blank",
+                  "title": "Bad Request",
+                  "status": 400,
+                  "detail": "Request body contains an invalid value.",
+                  "errors": [
+                    {
+                      "field": "reason",
+                      "message": "Allowed values are [EQUIPMENT_FAILURE, POWER_OUTAGE, EMERGENCY, OTHER]."
+                    }
+                  ]
+                }
               }
             }
           }
@@ -3067,15 +3282,6 @@
               "$ref": "#/components/schemas/ValidationProblem"
             },
             "examples": {
-              "showtime": {
-                "summary": "Showtime not found",
-                "value": {
-                  "type": "about:blank",
-                  "title": "Not Found",
-                  "status": 404,
-                  "detail": "Showtime not found"
-                }
-              },
               "auditorium": {
                 "summary": "Auditorium not found",
                 "value": {
@@ -3120,6 +3326,15 @@
                   "status": 404,
                   "detail": "Cinema not found"
                 }
+              },
+              "showtime": {
+                "summary": "Showtime not found",
+                "value": {
+                  "type": "about:blank",
+                  "title": "Not Found",
+                  "status": 404,
+                  "detail": "Showtime not found"
+                }
               }
             }
           }
@@ -3133,15 +3348,6 @@
               "$ref": "#/components/schemas/ValidationProblem"
             },
             "examples": {
-              "showtimeHasBookings": {
-                "summary": "Showtime has bookings",
-                "value": {
-                  "type": "about:blank",
-                  "title": "Conflict",
-                  "status": 409,
-                  "detail": "Showtime has Bookings"
-                }
-              },
               "cinemaHasAuditoriums": {
                 "summary": "Cinema has auditoriums",
                 "value": {
@@ -3233,6 +3439,15 @@
                   "title": "Conflict",
                   "status": 409,
                   "detail": "Booking is EXPIRED, only a Pending Booking can be paid"
+                }
+              },
+              "showtimeHasBookings": {
+                "summary": "Showtime has bookings",
+                "value": {
+                  "type": "about:blank",
+                  "title": "Conflict",
+                  "status": 409,
+                  "detail": "Showtime has Bookings"
                 }
               }
             }

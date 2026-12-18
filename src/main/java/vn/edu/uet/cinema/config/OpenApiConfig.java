@@ -17,6 +17,7 @@ import io.swagger.v3.oas.models.media.Schema;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.responses.ApiResponse;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -84,6 +85,10 @@ public class OpenApiConfig {
 			documentCancellationRequest(openApi);
 			hideStorageLimits(openApi);
 			documentPasswordLimits(openApi);
+			documentNullableShowtimeFields(openApi);
+			normalizeJsonSuccessMediaTypes(openApi);
+			documentPaginationHeaders(openApi);
+			documentShowtimeListCaching(openApi);
 			documentErrorResponses(openApi);
 		};
 	}
@@ -384,5 +389,114 @@ public class OpenApiConfig {
 				propertySchema.setMaxLength(72);
 			}
 		});
+	}
+
+	private static void documentNullableShowtimeFields(OpenAPI openApi) {
+		if (openApi.getComponents() == null || openApi.getComponents().getSchemas() == null) {
+			return;
+		}
+		Map<String, Schema> schemas = openApi.getComponents().getSchemas();
+		Schema<?> showtime = schemas.get("ShowtimeResponse");
+		if (showtime != null && showtime.getProperties() != null) {
+			Object cancellation = showtime.getProperties().get("cancellation");
+			if (cancellation instanceof Schema<?> existing) {
+				Schema<?> nullSchema = new Schema<>();
+				nullSchema.setTypes(new LinkedHashSet<>(List.of("null")));
+				Schema<?> nullableRef = new Schema<>()
+					.description(existing.getDescription())
+					.anyOf(List.of(
+						new Schema<>().$ref("#/components/schemas/CancellationResponse"),
+						nullSchema));
+				showtime.getProperties().put("cancellation", nullableRef);
+			}
+		}
+		Schema<?> cancellationSchema = schemas.get("CancellationResponse");
+		if (cancellationSchema != null && cancellationSchema.getProperties() != null) {
+			Object note = cancellationSchema.getProperties().get("note");
+			if (note instanceof Schema<?> noteSchema) {
+				noteSchema.setType(null);
+				noteSchema.setTypes(new LinkedHashSet<>(List.of("string", "null")));
+			}
+		}
+	}
+
+	private static void normalizeJsonSuccessMediaTypes(OpenAPI openApi) {
+		if (openApi.getPaths() == null) {
+			return;
+		}
+		openApi.getPaths().values().forEach(pathItem -> pathItem.readOperations().forEach(operation -> {
+			if (operation.getResponses() == null) {
+				return;
+			}
+			operation.getResponses().forEach((code, response) -> {
+				if (!code.startsWith("2") || response.getContent() == null) {
+					return;
+				}
+				Content content = response.getContent();
+				MediaType wildcard = content.remove("*/*");
+				if (wildcard != null && !content.containsKey("application/json")) {
+					content.addMediaType("application/json", wildcard);
+				}
+			});
+		}));
+	}
+
+	private static void documentPaginationHeaders(OpenAPI openApi) {
+		if (openApi.getPaths() == null) {
+			return;
+		}
+		List<String> paginatedPaths = List.of(
+			"/api/movies", "/api/cinemas", "/api/bookings", "/api/admin/accounts", "/api/admin/audit-logs");
+		for (String path : paginatedPaths) {
+			var pathItem = openApi.getPaths().get(path);
+			if (pathItem == null || pathItem.getGet() == null || pathItem.getGet().getResponses() == null) {
+				continue;
+			}
+			ApiResponse ok = pathItem.getGet().getResponses().get("200");
+			if (ok == null) {
+				continue;
+			}
+			ok.addHeaderObject("X-Total-Count", intHeader("int64", "Total matching items across all pages.", 42L));
+			ok.addHeaderObject("X-Page", intHeader("int32", "Zero-based page index returned.", 0));
+			ok.addHeaderObject("X-Page-Size", intHeader("int32", "Maximum number of items per page.", 20));
+			ok.addHeaderObject("X-Total-Pages", intHeader("int32", "Total number of pages for the requested size.", 3));
+		}
+	}
+
+	private static void documentShowtimeListCaching(OpenAPI openApi) {
+		if (openApi.getPaths() == null || openApi.getPaths().get("/api/showtimes") == null) {
+			return;
+		}
+		var get = openApi.getPaths().get("/api/showtimes").getGet();
+		if (get == null || get.getResponses() == null) {
+			return;
+		}
+		ApiResponse ok = get.getResponses().get("200");
+		if (ok != null) {
+			ok.addHeaderObject("ETag", etagHeader());
+			ok.addHeaderObject("Cache-Control", cacheControlHeader());
+		}
+		get.getResponses().putIfAbsent("304", new ApiResponse()
+			.description("Not Modified - client If-None-Match matches the current showtime list.")
+			.addHeaderObject("ETag", etagHeader())
+			.addHeaderObject("Cache-Control", cacheControlHeader()));
+	}
+
+	private static Header etagHeader() {
+		return new Header()
+			.description("Weak ETag for the showtime list.")
+			.schema(new StringSchema().example("W/\"st-0-1a2b3c4d\""));
+	}
+
+	private static Header cacheControlHeader() {
+		return new Header()
+			.description("Public cache directive.")
+			.schema(new StringSchema().example("max-age=60, public"));
+	}
+
+	private static Header intHeader(String format, String description, long example) {
+		return new Header()
+			.description(description)
+			.schema(new IntegerSchema().format(format).example(example));
 	}
 }
