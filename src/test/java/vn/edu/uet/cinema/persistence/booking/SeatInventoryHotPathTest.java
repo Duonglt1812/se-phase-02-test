@@ -347,12 +347,14 @@ class SeatInventoryHotPathTest {
 	@Test
 	void adaptivePreCheckAvoidsWriteRollbacksOnContentionAndLeavesColdShowtimesZeroOverhead() {
 		Auditorium hall = auditorium();
+		Auditorium coldHall = auditorium();
 		UUID hotShowtime = showtime(hall);
-		UUID coldShowtime = showtime(hall);
+		UUID coldShowtime = showtime(coldHall);
 		UUID seat1 = hall.seats().get(0).id();
 		UUID seat2 = hall.seats().get(1).id();
 		UUID seat3 = hall.seats().get(2).id();
 		UUID seat4 = hall.seats().get(3).id();
+		UUID coldSeat = coldHall.seats().get(0).id();
 
 		SimpleMeterRegistry registry = new SimpleMeterRegistry();
 		AtomicLong nanos = new AtomicLong(1_000_000_000L);
@@ -397,7 +399,7 @@ class SeatInventoryHotPathTest {
 
 		// 4. Another cold showtime incurs zero pre-check queries.
 		HoldOutcome coldHold = claim.hold(new Booking(UUID.randomUUID(), customer(), coldShowtime,
-			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now);
+			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(coldSeat, 100_000L))), now);
 		assertThat(coldHold).isInstanceOf(HoldOutcome.Held.class);
 		assertThat(registry.get(BookingMetrics.DB_QUERY_TIMER)
 			.tag("operation", "hold").tag("step", "pre_check").timer().count()).isEqualTo(11L);
