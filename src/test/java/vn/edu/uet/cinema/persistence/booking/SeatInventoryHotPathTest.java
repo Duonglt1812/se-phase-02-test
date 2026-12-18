@@ -3,6 +3,7 @@ package vn.edu.uet.cinema.persistence.booking;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
@@ -10,6 +11,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,6 +23,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionOperations;
 import vn.edu.uet.cinema.TestcontainersConfiguration;
 import vn.edu.uet.cinema.business.ConflictException;
 import vn.edu.uet.cinema.business.PageQuery;
@@ -47,6 +52,7 @@ import vn.edu.uet.cinema.business.showtime.inventory.HoldOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.PayOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatInventory;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatStatus;
+import vn.edu.uet.cinema.config.BookingMetrics;
 
 /**
  * Verification for Issue #48 (P10) and Issue #68 (P12):
@@ -62,6 +68,8 @@ import vn.edu.uet.cinema.business.showtime.inventory.SeatStatus;
 class SeatInventoryHotPathTest {
 
 	@Autowired JdbcClient jdbc;
+	@Autowired BookingEntityRepository jpa;
+	@Autowired TransactionOperations transaction;
 	@Autowired AccountService accounts;
 	@Autowired CinemaService cinemas;
 	@Autowired MovieService movies;
@@ -295,6 +303,139 @@ class SeatInventoryHotPathTest {
 		HoldOutcome cancelled = inventory.hold(new Booking(UUID.randomUUID(), customer(), showtimeId,
 			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(lapsedSeat, 100_000L))), now);
 		assertThat(cancelled).isEqualTo(new HoldOutcome.ShowtimeCancelled());
+	}
+
+	@Test
+	void raceAbandonBeforeConflictLookupSkipsFallbackTransactionAndReturnsFreeAgain() {
+		Auditorium hall = auditorium();
+		UUID showtimeId = showtime(hall);
+		UUID seatId = hall.seats().get(0).id();
+		UUID winnerId = customer();
+		UUID loserId = customer();
+
+		Booking winner = bookings.book(winnerId, showtimeId, List.of(seatId), now);
+
+		SimpleMeterRegistry registry = new SimpleMeterRegistry();
+		AtomicBoolean abandonOnLookup = new AtomicBoolean(true);
+		BookingMetrics hookMetrics = new BookingMetrics(registry) {
+			@Override
+			public <T> T timeDbQuery(String operation, String step, String strategy, Supplier<T> query) {
+				if ("conflict_lookup".equals(step) && abandonOnLookup.compareAndSet(true, false)) {
+					inventory.abandon(winnerId, winner.id());
+				}
+				return super.timeDbQuery(operation, step, strategy, query);
+			}
+		};
+		UniqueClaim claim = new UniqueClaim(jpa, transaction, hookMetrics, "unique", jdbc);
+
+		HoldOutcome outcome = claim.hold(new Booking(UUID.randomUUID(), loserId, showtimeId, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seatId, 100_000L))), now);
+
+		assertThat(outcome).isEqualTo(new HoldOutcome.SeatsTaken(List.of()));
+		assertThat(registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "persist_booking").timer().count()).isEqualTo(1L);
+		assertThat(registry.find(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "delete_lapsed_holds").timer()).isNull();
+		assertThat(claim.isHotShowtime(showtimeId)).isFalse();
+
+		// Seat was truly freed by winner's abandon, so a retry succeeds immediately.
+		HoldOutcome retry = claim.hold(new Booking(UUID.randomUUID(), loserId, showtimeId, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seatId, 100_000L))), now);
+		assertThat(retry).isInstanceOf(HoldOutcome.Held.class);
+	}
+
+	@Test
+	void adaptivePreCheckAvoidsWriteRollbacksOnContentionAndLeavesColdShowtimesZeroOverhead() {
+		Auditorium hall = auditorium();
+		UUID hotShowtime = showtime(hall);
+		UUID coldShowtime = showtime(hall);
+		UUID seat1 = hall.seats().get(0).id();
+		UUID seat2 = hall.seats().get(1).id();
+		UUID seat3 = hall.seats().get(2).id();
+		UUID seat4 = hall.seats().get(3).id();
+
+		SimpleMeterRegistry registry = new SimpleMeterRegistry();
+		AtomicLong nanos = new AtomicLong(1_000_000_000L);
+		UniqueClaim claim = new UniqueClaim(jpa, transaction, new BookingMetrics(registry), "unique", jdbc,
+			nanos::get, 3_000_000_000L);
+
+		// 1. Cold showtime fast path has zero pre-check overhead.
+		UUID holder1 = customer();
+		HoldOutcome firstHold = claim.hold(new Booking(UUID.randomUUID(), holder1, hotShowtime, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now);
+		assertThat(firstHold).isInstanceOf(HoldOutcome.Held.class);
+		UUID holder1BookingId = ((HoldOutcome.Held) firstHold).booking().id();
+		assertThat(claim.isHotShowtime(hotShowtime)).isFalse();
+		assertThat(registry.find(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "pre_check").timer()).isNull();
+
+		// 2. First seat conflict triggers adaptive contention window on hotShowtime.
+		HoldOutcome firstConflict = claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime,
+			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now);
+		assertThat(firstConflict).isEqualTo(new HoldOutcome.SeatsTaken(List.of(seat1)));
+		assertThat(claim.isHotShowtime(hotShowtime)).isTrue();
+		long persistAfterFirstConflict = registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "persist_booking").timer().count();
+		assertThat(persistAfterFirstConflict).isEqualTo(2L);
+
+		// 3. Subsequent contended requests hit read-only pre-check without opening any write tx.
+		for (int i = 0; i < 10; i++) {
+			HoldOutcome preChecked = claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime,
+				BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now);
+			assertThat(preChecked).isEqualTo(new HoldOutcome.SeatsTaken(List.of(seat1)));
+		}
+		// B4 precedence preserved in pre-check: CustomerHasPending takes priority over SeatsTaken.
+		HoldOutcome pendingConflict = claim.hold(new Booking(UUID.randomUUID(), holder1, hotShowtime,
+			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now);
+		assertThat(pendingConflict).isEqualTo(new HoldOutcome.CustomerHasPending(holder1BookingId));
+
+		assertThat(registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "pre_check").timer().count()).isEqualTo(11L);
+		assertThat(registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "persist_booking").timer().count())
+			.isEqualTo(persistAfterFirstConflict);
+
+		// 4. Another cold showtime incurs zero pre-check queries.
+		HoldOutcome coldHold = claim.hold(new Booking(UUID.randomUUID(), customer(), coldShowtime,
+			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now);
+		assertThat(coldHold).isInstanceOf(HoldOutcome.Held.class);
+		assertThat(registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "pre_check").timer().count()).isEqualTo(11L);
+
+		// 5. Lapsed hold on a hot showtime still reclaims via fallback cleanup.
+		Instant past = now.minusSeconds(700);
+		assertThat(inventory.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime, BookingStatus.PENDING,
+			past, past.plusSeconds(600), List.of(new BookedSeat(seat2, 100_000L))), past))
+			.isInstanceOf(HoldOutcome.Held.class);
+		HoldOutcome reclaimed = claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime,
+			BookingStatus.PENDING, now, now.plusSeconds(600), List.of(new BookedSeat(seat2, 100_000L))), now);
+		assertThat(reclaimed).isInstanceOf(HoldOutcome.Held.class);
+		assertThat(claim.isHotShowtime(hotShowtime)).isFalse();
+
+		// 6. Window expiry cools showtime down automatically.
+		assertThat(claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now))
+			.isEqualTo(new HoldOutcome.SeatsTaken(List.of(seat1)));
+		assertThat(claim.isHotShowtime(hotShowtime)).isTrue();
+		nanos.addAndGet(3_000_000_001L);
+		assertThat(claim.isHotShowtime(hotShowtime)).isFalse();
+		long preChecksBeforeCoolHold = registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "pre_check").timer().count();
+		assertThat(claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seat3, 100_000L))), now))
+			.isInstanceOf(HoldOutcome.Held.class);
+		assertThat(registry.get(BookingMetrics.DB_QUERY_TIMER)
+			.tag("operation", "hold").tag("step", "pre_check").timer().count()).isEqualTo(preChecksBeforeCoolHold);
+
+		// 7. Cancelled hot showtime returns ShowtimeCancelled from pre-check and clears hot state.
+		assertThat(claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seat1, 100_000L))), now))
+			.isEqualTo(new HoldOutcome.SeatsTaken(List.of(seat1)));
+		showtimes.cancel(hotShowtime, CancellationReason.EMERGENCY, "P19 cancel", now);
+		assertThat(claim.hold(new Booking(UUID.randomUUID(), customer(), hotShowtime, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seat4, 100_000L))), now))
+			.isEqualTo(new HoldOutcome.ShowtimeCancelled());
+		assertThat(claim.isHotShowtime(hotShowtime)).isFalse();
 	}
 
 	private UUID customer() {
