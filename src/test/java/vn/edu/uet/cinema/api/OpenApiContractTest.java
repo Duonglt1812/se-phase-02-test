@@ -309,6 +309,56 @@ class OpenApiContractTest {
 		assertProperty(schemas, "CancellationRequest", "note", "maxLength", 200);
 		assertProperty(schemas, "BookedSeat", "seatId", "example", "550e8400-e29b-41d4-a716-446655440020");
 		assertProperty(schemas, "BookedSeat", "price", "example", 100000);
+
+		// Verify B9 OpenAPI 3.1 contract fixes: application/json 2xx content, nullable cancellation/note, pagination headers, ETag/304.
+		paths.forEach((pathKey, pathObj) -> map(pathObj).forEach((methodName, opObj) -> {
+			if (!Set.of("get", "post", "put", "delete").contains(methodName)) {
+				return;
+			}
+			map(map(opObj).get("responses")).forEach((code, respObj) -> {
+				if (code.startsWith("2") && map(respObj).get("content") != null) {
+					Map<String, Object> content = map(map(respObj).get("content"));
+					assertThat(content).as(methodName + " " + pathKey + " " + code)
+						.containsKey("application/json")
+						.doesNotContainKey("*/*");
+				}
+			});
+		}));
+
+		List<Map<String, Object>> cancellationAnyOf = JsonPath.read(json,
+			"$.components.schemas.ShowtimeResponse.properties.cancellation.anyOf");
+		assertThat(cancellationAnyOf).hasSize(2);
+		assertThat(cancellationAnyOf.get(0)).containsEntry("$ref", "#/components/schemas/CancellationResponse");
+		assertThat(cancellationAnyOf.get(1)).containsEntry("type", "null");
+		List<String> noteTypes = JsonPath.read(json, "$.components.schemas.CancellationResponse.properties.note.type");
+		assertThat(noteTypes).containsExactlyInAnyOrder("string", "null");
+
+		for (String paginated : List.of("/api/movies", "/api/cinemas", "/api/bookings",
+			"/api/admin/accounts", "/api/admin/audit-logs")) {
+			Map<String, Object> headers = map(map(map(map(paths.get(paginated)).get("get")).get("responses"))
+				.get("200"));
+			assertThat(map(headers.get("headers"))).as(paginated)
+				.containsKeys("X-Total-Count", "X-Page", "X-Page-Size", "X-Total-Pages");
+		}
+		Map<String, Object> showtimeListResponses = map(map(map(paths.get("/api/showtimes")).get("get")).get("responses"));
+		assertThat(map(map(showtimeListResponses.get("200")).get("headers"))).containsKeys("ETag", "Cache-Control");
+		assertThat(showtimeListResponses).containsKey("304");
+	}
+
+	@Test
+	void boundaryDatesReturn400AndUnsupportedAcceptReturns406() throws Exception {
+		mvc.perform(get("/api/showtimes").param("date", "+999999999-12-31"))
+			.andExpect(status().isBadRequest())
+			.andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON));
+
+		mvc.perform(get("/api/showtimes").param("date", "-999999999-01-01"))
+			.andExpect(status().isOk());
+
+		mvc.perform(get("/api/showtimes").param("date", "2026-05-01").accept(MediaType.APPLICATION_XML))
+			.andExpect(status().isNotAcceptable());
+
+		mvc.perform(get("/api/showtimes/" + java.util.UUID.randomUUID() + "/seats").accept(MediaType.APPLICATION_XML))
+			.andExpect(status().isNotAcceptable());
 	}
 
 	@Test

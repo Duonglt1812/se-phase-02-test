@@ -170,12 +170,12 @@ public class BookingService {
 		if (idempotencyKey.indexOf('\0') >= 0) {
 			throw new InvalidBookingException("Idempotency-Key must not contain a NUL character");
 		}
+		if (idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+			throw new InvalidBookingException("Idempotency-Key must be at most " + MAX_IDEMPOTENCY_KEY_LENGTH + " characters");
+		}
 		String trimmed = idempotencyKey.strip();
 		if (trimmed.isEmpty()) {
 			throw new InvalidBookingException("Idempotency-Key must not be blank");
-		}
-		if (trimmed.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
-			throw new InvalidBookingException("Idempotency-Key must be at most " + MAX_IDEMPOTENCY_KEY_LENGTH + " characters");
 		}
 		return trimmed;
 	}

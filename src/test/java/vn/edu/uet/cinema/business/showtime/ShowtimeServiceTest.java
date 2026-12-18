@@ -392,6 +392,16 @@ class ShowtimeServiceTest {
 	}
 
 	@Test
+	void createRejectsBoundaryInstantOverflowAsInvalidShowtime() {
+		UUID movieId = movie(90);
+		Auditorium auditorium = auditoriumRows.save(new Auditorium(UUID.randomUUID(), UUID.randomUUID(), "Hall", 1, 1,
+			List.of(new Seat(UUID.randomUUID(), "A", 1, SeatType.STANDARD))));
+
+		assertThatThrownBy(() -> service.create(movieId, auditorium.id(), Instant.MAX, 100_000))
+			.isInstanceOf(InvalidShowtimeException.class);
+	}
+
+	@Test
 	void concurrentGetCannotPoisonScheduledCacheAcrossDeleteOrCancel() throws Exception {
 		AtomicBoolean pauseNextFindById = new AtomicBoolean(false);
 		CountDownLatch readerReadDb = new CountDownLatch(1);
