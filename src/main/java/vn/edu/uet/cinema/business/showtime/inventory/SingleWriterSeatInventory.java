@@ -30,7 +30,7 @@ public class SingleWriterSeatInventory implements SeatInventory {
 	private final long lockTimeoutSeconds;
 	private final LongConsumer lockWaitObserver;
 
-	private final ConcurrentHashMap<UUID, ReentrantLock> lanes = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<UUID, Lane> lanes = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<UUID, ShowtimeSeats> models = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<UUID, AtomicLong> versions = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<UUID, HeldBookingRef> bookingIndex = new ConcurrentHashMap<>();
@@ -69,23 +69,23 @@ public class SingleWriterSeatInventory implements SeatInventory {
 		}
 
 		// 2. Protected path: acquire per-showtime lane
-		ReentrantLock lane = laneFor(showtimeId);
-		boolean acquired;
-		long lockStart = System.nanoTime();
+		Lane lane = laneFor(showtimeId);
+		boolean acquired = false;
 		try {
-			acquired = lane.tryLock(lockTimeoutSeconds, TimeUnit.SECONDS);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			return new HoldOutcome.Busy();
-		} finally {
-			lockWaitObserver.accept(System.nanoTime() - lockStart);
-		}
+			long lockStart = System.nanoTime();
+			try {
+				acquired = lane.lock.tryLock(lockTimeoutSeconds, TimeUnit.SECONDS);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return new HoldOutcome.Busy();
+			} finally {
+				lockWaitObserver.accept(System.nanoTime() - lockStart);
+			}
 
-		if (!acquired) {
-			return new HoldOutcome.Busy();
-		}
+			if (!acquired) {
+				return new HoldOutcome.Busy();
+			}
 
-		try {
 			// 3. Re-check customer pending and in-memory model inside the lane
 			HoldOutcome lanePendingConflict = findLiveCustomerPending(pending, now);
 			if (lanePendingConflict != null) {
@@ -132,7 +132,10 @@ public class SingleWriterSeatInventory implements SeatInventory {
 
 			return outcome;
 		} finally {
-			lane.unlock();
+			if (acquired) {
+				lane.lock.unlock();
+			}
+			releaseLane(showtimeId);
 		}
 	}
 
@@ -231,21 +234,41 @@ public class SingleWriterSeatInventory implements SeatInventory {
 	}
 
 	@Override
+	public Map<UUID, SeatOccupancy> occupancies(UUID showtimeId, Instant now) {
+		ShowtimeSeats model = models.get(showtimeId);
+		if (model == null) {
+			return delegate.occupancies(showtimeId, now);
+		}
+		Map<UUID, SeatOccupancy> result = new HashMap<>();
+		model.seats.forEach((seatId, entry) -> {
+			if (entry.sold) {
+				result.put(seatId, new SeatOccupancy(SeatStatus.SOLD, null));
+			} else if (entry.isOccupied(now)) {
+				result.put(seatId, new SeatOccupancy(SeatStatus.HELD, entry.expiresAt));
+			}
+		});
+		return result;
+	}
+
+	@Override
 	public CancelOutcome cancel(UUID showtimeId, Cancellation cancellation, Instant now) {
 		return cancel(null, showtimeId, cancellation, now);
 	}
 
 	@Override
 	public CancelOutcome cancel(UUID actorId, UUID showtimeId, Cancellation cancellation, Instant now) {
-		CancelOutcome outcome = actorId == null
-			? delegate.cancel(showtimeId, cancellation, now)
-			: delegate.cancel(actorId, showtimeId, cancellation, now);
-		AtomicLong version = versions.get(showtimeId);
-		if (version != null) {
-			version.incrementAndGet();
+		Lane lane = laneFor(showtimeId);
+		lane.lock.lock();
+		try {
+			CancelOutcome outcome = actorId == null
+				? delegate.cancel(showtimeId, cancellation, now)
+				: delegate.cancel(actorId, showtimeId, cancellation, now);
+			evictShowtime(showtimeId);
+			return outcome;
+		} finally {
+			lane.lock.unlock();
+			releaseLane(showtimeId);
 		}
-		evictShowtime(showtimeId);
-		return outcome;
 	}
 
 	@Override
@@ -255,15 +278,18 @@ public class SingleWriterSeatInventory implements SeatInventory {
 
 	@Override
 	public DeleteOutcome delete(UUID actorId, UUID showtimeId, Instant now) {
-		DeleteOutcome outcome = actorId == null
-			? delegate.delete(showtimeId, now)
-			: delegate.delete(actorId, showtimeId, now);
-		AtomicLong version = versions.get(showtimeId);
-		if (version != null) {
-			version.incrementAndGet();
+		Lane lane = laneFor(showtimeId);
+		lane.lock.lock();
+		try {
+			DeleteOutcome outcome = actorId == null
+				? delegate.delete(showtimeId, now)
+				: delegate.delete(actorId, showtimeId, now);
+			evictShowtime(showtimeId);
+			return outcome;
+		} finally {
+			lane.lock.unlock();
+			releaseLane(showtimeId);
 		}
-		evictShowtime(showtimeId);
-		return outcome;
 	}
 
 	private HoldOutcome findLiveCustomerPending(Booking pending, Instant now) {
@@ -332,8 +358,17 @@ public class SingleWriterSeatInventory implements SeatInventory {
 		}
 	}
 
-	private ReentrantLock laneFor(UUID showtimeId) {
-		return lanes.computeIfAbsent(showtimeId, id -> new ReentrantLock());
+	/** Reserve the lane before attempting to lock it, including while waiting. */
+	private Lane laneFor(UUID showtimeId) {
+		return lanes.compute(showtimeId, (id, existing) -> {
+			Lane lane = existing == null ? new Lane() : existing;
+			lane.users++;
+			return lane;
+		});
+	}
+
+	private void releaseLane(UUID showtimeId) {
+		lanes.computeIfPresent(showtimeId, (id, lane) -> --lane.users == 0 ? null : lane);
 	}
 
 	private AtomicLong versionFor(UUID showtimeId) {
@@ -342,7 +377,6 @@ public class SingleWriterSeatInventory implements SeatInventory {
 
 	private void evictShowtime(UUID showtimeId) {
 		models.remove(showtimeId);
-		lanes.remove(showtimeId);
 		versions.remove(showtimeId);
 		bookingIndex.entrySet().removeIf(e -> showtimeId.equals(e.getValue().showtimeId()));
 		customerPending.entrySet().removeIf(e -> showtimeId.equals(e.getValue().showtimeId()));
@@ -356,13 +390,12 @@ public class SingleWriterSeatInventory implements SeatInventory {
 		AtomicLong version = versionFor(showtimeId);
 		while (true) {
 			long v0 = version.get();
-			Map<UUID, SeatStatus> currentStatuses = delegate.statuses(showtimeId, now);
+			Map<UUID, SeatOccupancy> occupancies = delegate.occupancies(showtimeId, now);
 			ShowtimeSeats newModel = new ShowtimeSeats();
-			for (Map.Entry<UUID, SeatStatus> entry : currentStatuses.entrySet()) {
-				boolean sold = entry.getValue() == SeatStatus.SOLD;
-				// A held status from cold read is treated as live until time lapse
-				Instant expires = sold ? null : now.plusSeconds(600);
-				newModel.seats.put(entry.getKey(), new SeatEntry(null, expires, sold));
+			for (Map.Entry<UUID, SeatOccupancy> entry : occupancies.entrySet()) {
+				SeatOccupancy occupancy = entry.getValue();
+				newModel.seats.put(entry.getKey(), new SeatEntry(null, occupancy.expiresAt(),
+					occupancy.status() == SeatStatus.SOLD));
 			}
 			models.put(showtimeId, newModel);
 			if (v0 == version.get()) {
@@ -381,6 +414,12 @@ public class SingleWriterSeatInventory implements SeatInventory {
 
 	private static final class ShowtimeSeats {
 		final ConcurrentHashMap<UUID, SeatEntry> seats = new ConcurrentHashMap<>();
+	}
+
+	private static final class Lane {
+		final ReentrantLock lock = new ReentrantLock();
+		// Accessed only inside the map's atomic computations.
+		int users;
 	}
 
 	private record SeatEntry(UUID bookingId, Instant expiresAt, boolean sold) {
