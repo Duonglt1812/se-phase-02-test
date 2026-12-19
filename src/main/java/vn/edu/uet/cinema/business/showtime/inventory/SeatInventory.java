@@ -44,6 +44,9 @@ public interface SeatInventory {
 	/** The Seats of the Showtime that are HELD or SOLD at {@code now}. Missing Seats are AVAILABLE. */
 	Map<UUID, SeatStatus> statuses(UUID showtimeId, Instant now);
 
+	/** The same occupied Seats, including the actual expiry of each live Hold. SOLD seats have no expiry. */
+	Map<UUID, SeatOccupancy> occupancies(UUID showtimeId, Instant now);
+
 	/**
 	 * Cancels the Showtime if it is Scheduled and has not ended at {@code now}. In the same transaction, and in this
 	 * order, its Pending Bookings are deleted and its Confirmed ones become Refunded (ADR 0005).

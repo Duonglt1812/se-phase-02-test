@@ -221,6 +221,20 @@ public class InMemorySeatInventory implements SeatInventory, BookingRepository, 
 	}
 
 	@Override
+	public synchronized Map<UUID, SeatOccupancy> occupancies(UUID showtimeId, Instant now) {
+		Map<UUID, SeatOccupancy> result = new HashMap<>();
+		for (Booking b : rows.values()) {
+			if (b.showtimeId().equals(showtimeId) && b.occupiesSeatsAt(now)) {
+				SeatOccupancy occupancy = b.status() == BookingStatus.PENDING
+					? new SeatOccupancy(SeatStatus.HELD, b.expiresAt())
+					: new SeatOccupancy(SeatStatus.SOLD, null);
+				b.seats().forEach(seat -> result.put(seat.seatId(), occupancy));
+			}
+		}
+		return result;
+	}
+
+	@Override
 	public synchronized CancelOutcome cancel(UUID showtimeId, Cancellation cancellation, Instant now) {
 		return cancel(null, showtimeId, cancellation, now);
 	}

@@ -92,7 +92,8 @@ interface BookingEntityRepository extends JpaRepository<BookingEntity, UUID> {
 	 * {@code booking.showtime_id}, which no index leads. The two are equal: {@code fk_booked_seat_booking} ties them.
 	 */
 	@Query(nativeQuery = true, value = """
-		select s.seat_id as seatId, b.status as status from booked_seat s join booking b on b.id = s.booking_id
+		select s.seat_id as seatId, b.status as status, b.expires_at as expiresAt
+		from booked_seat s join booking b on b.id = s.booking_id
 		where s.showtime_id = :showtimeId and
 		""" + OCCUPIES)
 	List<OccupiedSeat> findOccupiedSeats(UUID showtimeId, Instant now);
@@ -177,6 +178,8 @@ interface BookingEntityRepository extends JpaRepository<BookingEntity, UUID> {
 		UUID getSeatId();
 
 		String getStatus();
+
+		Instant getExpiresAt();
 	}
 
 	interface PaymentTxLookup {

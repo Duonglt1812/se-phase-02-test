@@ -23,6 +23,7 @@ import vn.edu.uet.cinema.business.showtime.inventory.DeleteOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.HoldOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.PayOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatInventory;
+import vn.edu.uet.cinema.business.showtime.inventory.SeatOccupancy;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatStatus;
 import vn.edu.uet.cinema.business.showtime.inventory.SingleWriterSeatInventory;
 
@@ -150,6 +151,11 @@ class BookingMetricsTest {
 
 		@Override
 		public Map<UUID, SeatStatus> statuses(UUID showtimeId, Instant now) {
+			return Map.of();
+		}
+
+		@Override
+		public Map<UUID, SeatOccupancy> occupancies(UUID showtimeId, Instant now) {
 			return Map.of();
 		}
 

@@ -12,13 +12,179 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import vn.edu.uet.cinema.business.auditorium.InMemoryAuditoriums;
 import vn.edu.uet.cinema.business.showtime.InMemoryShowtimes;
+import vn.edu.uet.cinema.business.showtime.Showtime;
+import vn.edu.uet.cinema.business.showtime.ShowtimeStatus;
 
 class SingleWriterSeatInventoryTest {
 
 	private final Instant now = Instant.now();
+
+	@Test
+	void coldLoadedHoldsExpireAtTheirOwnDeadline() {
+		InMemorySeatInventory fake = new InMemorySeatInventory(new InMemoryShowtimes(new InMemoryAuditoriums()));
+		SingleWriterSeatInventory writer = new SingleWriterSeatInventory(fake);
+		UUID showtimeId = UUID.randomUUID();
+		UUID shortSeat = UUID.randomUUID();
+		UUID longSeat = UUID.randomUUID();
+		UUID soldSeat = UUID.randomUUID();
+		Instant shortExpiry = now.plusSeconds(5);
+		Instant longExpiry = now.plusSeconds(30);
+		fake.store(pending(showtimeId, UUID.randomUUID(), shortSeat, shortExpiry));
+		fake.store(pending(showtimeId, UUID.randomUUID(), longSeat, longExpiry));
+		fake.store(pending(showtimeId, UUID.randomUUID(), soldSeat, shortExpiry).confirmed());
+
+		Booking next = pending(showtimeId, UUID.randomUUID(), shortSeat, now.plusSeconds(600));
+		assertThat(writer.hold(next, now)).isEqualTo(new HoldOutcome.SeatsTaken(List.of(shortSeat)));
+		assertThat(writer.statuses(showtimeId, shortExpiry.minusNanos(1)))
+			.containsEntry(shortSeat, SeatStatus.HELD);
+		assertThat(writer.statuses(showtimeId, shortExpiry))
+			.doesNotContainKey(shortSeat).containsEntry(longSeat, SeatStatus.HELD)
+			.containsEntry(soldSeat, SeatStatus.SOLD);
+		assertThat(writer.hold(next, shortExpiry)).isEqualTo(new HoldOutcome.Held(next));
+		assertThat(writer.statuses(showtimeId, longExpiry))
+			.doesNotContainKey(longSeat).containsEntry(soldSeat, SeatStatus.SOLD);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = {false, true})
+	void showtimeMutationWaitsForCommittedHoldToPublishItsIndex(boolean delete) throws Exception {
+		InMemoryShowtimes showtimes = new InMemoryShowtimes(new InMemoryAuditoriums());
+		UUID showtimeId = UUID.randomUUID();
+		showtimes.save(new Showtime(showtimeId, UUID.randomUUID(), UUID.randomUUID(), now,
+			now.plusSeconds(3600), 100_000, ShowtimeStatus.SCHEDULED, null));
+		CountDownLatch committed = new CountDownLatch(1);
+		CountDownLatch publish = new CountDownLatch(1);
+		CountDownLatch mutationStarted = new CountDownLatch(1);
+		CountDownLatch mutationEntered = new CountDownLatch(1);
+		UUID customer = UUID.randomUUID();
+		Booking first = pending(showtimeId, customer, UUID.randomUUID(), now.plusSeconds(5));
+		InMemorySeatInventory fake = new InMemorySeatInventory(showtimes) {
+			@Override
+			public HoldOutcome hold(Booking booking, Instant at) {
+				HoldOutcome result = super.hold(booking, at);
+				if (booking.id().equals(first.id())) {
+					committed.countDown();
+					await(publish);
+				}
+				return result;
+			}
+
+			@Override
+			public CancelOutcome cancel(UUID actorId, UUID id, Cancellation cancellation, Instant at) {
+				mutationEntered.countDown();
+				return super.cancel(actorId, id, cancellation, at);
+			}
+
+			@Override
+			public DeleteOutcome delete(UUID actorId, UUID id, Instant at) {
+				mutationEntered.countDown();
+				return super.delete(actorId, id, at);
+			}
+		};
+		SingleWriterSeatInventory writer = new SingleWriterSeatInventory(fake);
+		Instant mutationTime = delete ? first.expiresAt() : now;
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<HoldOutcome> hold = pool.submit(() -> writer.hold(first, now));
+			await(committed);
+			Future<?> mutation = pool.submit(() -> {
+				mutationStarted.countDown();
+				UUID actor = UUID.randomUUID();
+				return delete ? writer.delete(actor, showtimeId, mutationTime)
+					: writer.cancel(actor, showtimeId, new Cancellation(CancellationReason.POWER_OUTAGE, "storm"), mutationTime);
+			});
+			await(mutationStarted);
+			assertThat(mutationEntered.await(200, TimeUnit.MILLISECONDS)).isFalse();
+			publish.countDown();
+			assertThat(hold.get(5, TimeUnit.SECONDS)).isEqualTo(new HoldOutcome.Held(first));
+			assertThat(mutation.get(5, TimeUnit.SECONDS))
+				.isEqualTo(delete ? new DeleteOutcome.Deleted() : new CancelOutcome.Cancelled());
+			assertThat(fake.rows()).doesNotContainKey(first.id());
+			Booking next = pending(UUID.randomUUID(), customer, UUID.randomUUID(), now.plusSeconds(600));
+			assertThat(writer.hold(next, mutationTime)).isEqualTo(new HoldOutcome.Held(next));
+		} finally {
+			publish.countDown();
+			pool.shutdownNow();
+		}
+	}
+
+	private Booking pending(UUID showtimeId, UUID customerId, UUID seatId, Instant expiry) {
+		return new Booking(UUID.randomUUID(), customerId, showtimeId, BookingStatus.PENDING, now, expiry,
+			List.of(new BookedSeat(seatId, 100_000)));
+	}
+
+	private static void await(CountDownLatch latch) {
+		try {
+			assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(e);
+		}
+	}
+
+	@Test
+	void evictionKeepsTheLaneSharedWithAlreadyQueuedHolds() throws Exception {
+		UUID showtimeId = UUID.randomUUID();
+		Booking first = pending(showtimeId, UUID.randomUUID(), UUID.randomUUID(), now.plusSeconds(600));
+		Booking second = pending(showtimeId, UUID.randomUUID(), UUID.randomUUID(), now.plusSeconds(600));
+		Booking third = pending(showtimeId, UUID.randomUUID(), UUID.randomUUID(), now.plusSeconds(600));
+		CountDownLatch firstEntered = new CountDownLatch(1);
+		CountDownLatch releaseFirst = new CountDownLatch(1);
+		CountDownLatch secondStarted = new CountDownLatch(1);
+		CountDownLatch secondEntered = new CountDownLatch(1);
+		CountDownLatch releaseSecond = new CountDownLatch(1);
+		AtomicReference<Thread> secondThread = new AtomicReference<>();
+		InMemorySeatInventory fake = new InMemorySeatInventory(new InMemoryShowtimes(new InMemoryAuditoriums())) {
+			@Override
+			public HoldOutcome hold(Booking booking, Instant at) {
+				if (booking.id().equals(first.id())) {
+					firstEntered.countDown();
+					await(releaseFirst);
+					return new HoldOutcome.ShowtimeGone();
+				}
+				if (booking.id().equals(second.id())) {
+					secondEntered.countDown();
+					await(releaseSecond);
+				}
+				return super.hold(booking, at);
+			}
+		};
+		SingleWriterSeatInventory writer = new SingleWriterSeatInventory(fake, 2);
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<HoldOutcome> firstResult = pool.submit(() -> writer.hold(first, now));
+			await(firstEntered);
+			Future<HoldOutcome> secondResult = pool.submit(() -> {
+				secondThread.set(Thread.currentThread());
+				secondStarted.countDown();
+				return writer.hold(second, now);
+			});
+			await(secondStarted);
+			// Wait until the second caller is parked in the timed lane acquisition.
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+			while (secondThread.get().getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+				Thread.sleep(1);
+			}
+			assertThat(secondThread.get().getState()).isEqualTo(Thread.State.TIMED_WAITING);
+			releaseFirst.countDown();
+			assertThat(firstResult.get(5, TimeUnit.SECONDS)).isEqualTo(new HoldOutcome.ShowtimeGone());
+			await(secondEntered);
+			assertThat(writer.hold(third, now)).isEqualTo(new HoldOutcome.Busy());
+			releaseSecond.countDown();
+			assertThat(secondResult.get(5, TimeUnit.SECONDS)).isEqualTo(new HoldOutcome.Held(second));
+			assertThat(writer.hold(third, now)).isEqualTo(new HoldOutcome.Held(third));
+		} finally {
+			releaseFirst.countDown();
+			releaseSecond.countDown();
+			pool.shutdownNow();
+		}
+	}
 
 	@Test
 	void fastPathRejectsTakenSeatsLockFree() {
@@ -87,6 +253,11 @@ class SingleWriterSeatInventoryTest {
 
 			@Override
 			public Map<UUID, SeatStatus> statuses(UUID showtimeId, Instant now) {
+				return Map.of();
+			}
+
+			@Override
+			public Map<UUID, SeatOccupancy> occupancies(UUID showtimeId, Instant now) {
 				return Map.of();
 			}
 
@@ -289,18 +460,20 @@ class SingleWriterSeatInventoryTest {
 			now.plus(10, ChronoUnit.MINUTES), List.of(new BookedSeat(warmSeat, 100_000)));
 		assertThat(singleWriter.hold(initial, now)).isInstanceOf(HoldOutcome.Held.class);
 
-		// Simulate out-of-band temporary hold stored in delegate (expires in 10 minutes)
+		// Simulate an out-of-band hold with only 30 seconds of its lifetime left.
 		Booking outOfBandHold = new Booking(UUID.randomUUID(), UUID.randomUUID(), showtimeId, BookingStatus.PENDING,
-			now, now.plus(10, ChronoUnit.MINUTES), List.of(new BookedSeat(driftedSeat, 100_000)));
+			now.minusSeconds(570), now.plusSeconds(30), List.of(new BookedSeat(driftedSeat, 100_000)));
 		fake.store(outOfBandHold);
 
 		// Hold hits delegate drift -> SeatsTaken, must NOT permanently mark driftedSeat as SOLD
 		Booking attempt1 = new Booking(UUID.randomUUID(), UUID.randomUUID(), showtimeId, BookingStatus.PENDING, now,
 			now.plus(10, ChronoUnit.MINUTES), List.of(new BookedSeat(driftedSeat, 100_000)));
 		assertThat(singleWriter.hold(attempt1, now)).isInstanceOf(HoldOutcome.SeatsTaken.class);
+		// Force a reload while the out-of-band hold is still live.
+		assertThat(singleWriter.hold(attempt1, now.plusSeconds(10))).isInstanceOf(HoldOutcome.SeatsTaken.class);
 
 		// After the out-of-band hold expires, holding driftedSeat must succeed
-		Instant afterLapse = now.plus(11, ChronoUnit.MINUTES);
+		Instant afterLapse = outOfBandHold.expiresAt();
 		Booking attempt2 = new Booking(UUID.randomUUID(), UUID.randomUUID(), showtimeId, BookingStatus.PENDING,
 			afterLapse, afterLapse.plus(10, ChronoUnit.MINUTES), List.of(new BookedSeat(driftedSeat, 100_000)));
 		assertThat(singleWriter.hold(attempt2, afterLapse)).isInstanceOf(HoldOutcome.Held.class);
