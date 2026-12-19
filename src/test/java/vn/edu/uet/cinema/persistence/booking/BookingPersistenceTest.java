@@ -26,6 +26,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -47,10 +48,14 @@ import vn.edu.uet.cinema.business.showtime.inventory.AbandonOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.BookedSeat;
 import vn.edu.uet.cinema.business.showtime.inventory.Booking;
 import vn.edu.uet.cinema.business.showtime.inventory.BookingStatus;
+import vn.edu.uet.cinema.business.showtime.inventory.CancelOutcome;
+import vn.edu.uet.cinema.business.showtime.inventory.Cancellation;
 import vn.edu.uet.cinema.business.showtime.inventory.CancellationReason;
+import vn.edu.uet.cinema.business.showtime.inventory.DeleteOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.HoldOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.PayOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatInventory;
+import vn.edu.uet.cinema.business.showtime.inventory.SeatOccupancy;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatStatus;
 import vn.edu.uet.cinema.business.showtime.inventory.SingleWriterSeatInventory;
 import vn.edu.uet.cinema.config.SeatInventoryStrategy;
@@ -72,6 +77,83 @@ class BookingPersistenceTest {
 	@Autowired DataSource dataSource;
 
 	private final Instant now = Instant.now();
+
+	@ParameterizedTest
+	@ValueSource(booleans = {false, true})
+	void singleWriterColdLoadReadsActualExpiryFromBothPersistencePaths(boolean jdbc) {
+		Auditorium hall = auditorium();
+		UUID showtime = showtime(hall);
+		UUID shortSeat = hall.seats().get(0).id();
+		UUID longSeat = hall.seats().get(1).id();
+		UUID soldSeat = hall.seats().get(2).id();
+		Instant at = now.truncatedTo(ChronoUnit.MICROS);
+		Booking shortHold = bookings.book(customer(), showtime, List.of(shortSeat), at.minusSeconds(595));
+		Booking longHold = bookings.book(customer(), showtime, List.of(longSeat), at.minusSeconds(570));
+		Booking sold = bookings.book(customer(), showtime, List.of(soldSeat), at);
+		bookings.pay(sold.customerId(), sold.id(), at);
+
+		SeatInventory delegate = jdbc ? inventory : new JpaSeatInventory(jpa, transaction);
+		assertThat(delegate.occupancies(showtime, at))
+			.containsExactlyInAnyOrderEntriesOf(Map.of(
+				shortSeat, new SeatOccupancy(SeatStatus.HELD, shortHold.expiresAt()),
+				longSeat, new SeatOccupancy(SeatStatus.HELD, longHold.expiresAt()),
+				soldSeat, new SeatOccupancy(SeatStatus.SOLD, null)));
+		SingleWriterSeatInventory writer = new SingleWriterSeatInventory(delegate);
+		Booking fresh = new Booking(UUID.randomUUID(), customer(), showtime, BookingStatus.PENDING,
+			at, at.plusSeconds(600), List.of(new BookedSeat(shortSeat, 100_000)));
+		assertThat(writer.hold(fresh, at)).isEqualTo(new HoldOutcome.SeatsTaken(List.of(shortSeat)));
+		assertThat(writer.statuses(showtime, shortHold.expiresAt())).doesNotContainKey(shortSeat)
+			.containsEntry(longSeat, SeatStatus.HELD).containsEntry(soldSeat, SeatStatus.SOLD);
+		assertThat(writer.hold(fresh, shortHold.expiresAt())).isInstanceOf(HoldOutcome.Held.class);
+	}
+
+	@Test
+	void seatRowsHoldWaitingOnConcurrentShowtimeDeleteReturnsShowtimeGone() throws Exception {
+		Auditorium hall = auditorium();
+		UUID showtime = showtime(hall);
+		UUID seat = hall.seats().get(0).id();
+		Booking pending = new Booking(UUID.randomUUID(), customer(), showtime, BookingStatus.PENDING,
+			now, now.plusSeconds(600), List.of(new BookedSeat(seat, 100_000)));
+		SeatInventory seatRows = seatInventoryFor(SeatInventoryStrategy.SEAT_ROWS);
+
+		try (Connection conn = dataSource.getConnection()) {
+			conn.setAutoCommit(false);
+			try (PreparedStatement delete = conn.prepareStatement("delete from showtime where id = ?")) {
+				delete.setObject(1, showtime);
+				assertThat(delete.executeUpdate()).isEqualTo(1);
+			}
+			CompletableFuture<HoldOutcome> hold = CompletableFuture.supplyAsync(() -> seatRows.hold(pending, now));
+			waitForBlockedLock(conn);
+			conn.commit();
+			assertThat(hold.get(10, TimeUnit.SECONDS)).isEqualTo(new HoldOutcome.ShowtimeGone());
+		}
+		assertThat(seatRows.hold(pending, now)).isEqualTo(new HoldOutcome.ShowtimeGone());
+		assertThat(repository.findById(pending.id())).isEmpty();
+		assertThat(seatRows.statuses(showtime, now)).isEmpty();
+	}
+
+	@Test
+	void singleWriterCancellationReleasesCustomerForAnotherShowtimeAndDeletePreservesLiveBooking() {
+		Auditorium hall = auditorium();
+		UUID firstShowtime = showtime(hall);
+		Auditorium secondHall = auditorium();
+		UUID secondShowtime = showtime(secondHall);
+		UUID customer = customer();
+		Instant at = now.truncatedTo(ChronoUnit.MICROS);
+		SingleWriterSeatInventory writer = new SingleWriterSeatInventory(inventory);
+		Booking first = new Booking(UUID.randomUUID(), customer, firstShowtime, BookingStatus.PENDING,
+			at, at.plusSeconds(600), List.of(new BookedSeat(hall.seats().get(0).id(), 100_000)));
+		assertThat(writer.hold(first, at)).isInstanceOf(HoldOutcome.Held.class);
+		assertThat(writer.delete(firstShowtime, at)).isEqualTo(new DeleteOutcome.HasBookings());
+		assertThat(repository.findById(first.id())).isPresent();
+		assertThat(writer.cancel(firstShowtime, new Cancellation(CancellationReason.POWER_OUTAGE, "storm"), at))
+			.isEqualTo(new CancelOutcome.Cancelled());
+		assertThat(repository.findById(first.id())).isEmpty();
+		UUID secondSeat = secondHall.seats().get(0).id();
+		Booking second = new Booking(UUID.randomUUID(), customer, secondShowtime, BookingStatus.PENDING,
+			at, at.plusSeconds(600), List.of(new BookedSeat(secondSeat, 100_000)));
+		assertThat(writer.hold(second, at)).isInstanceOf(HoldOutcome.Held.class);
+	}
 
 	@Test
 	void concurrentBookingsOfTheSameSeatsInAnyOrderHaveExactlyOneWinnerAndNoOtherError() throws Exception {
