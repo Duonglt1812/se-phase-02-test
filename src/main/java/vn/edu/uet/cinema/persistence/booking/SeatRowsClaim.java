@@ -46,6 +46,11 @@ class SeatRowsClaim implements Claim {
 				// 1. Share lock showtime row (ADR 0005)
 				String showtimeStatus = metrics.timeLockQuery("showtime_share", "hold", "lock_showtime", strategy,
 					() -> jpa.lockShowtimeStatus(booking.showtimeId()));
+				if (showtimeStatus == null) {
+					status.setRollbackOnly();
+					rollbackOnly[0] = true;
+					return new HoldOutcome.ShowtimeGone();
+				}
 				if ("CANCELLED".equals(showtimeStatus)) {
 					status.setRollbackOnly();
 					rollbackOnly[0] = true;
@@ -99,7 +104,7 @@ class SeatRowsClaim implements Claim {
 					() -> jpa.findTakenSeats(booking.showtimeId(), seatIds, now)));
 				return new HoldOutcome.SeatsTaken(seatIds.stream().filter(taken::contains).toList());
 			}
-			if (hasConstraint(e, "fk_booking_showtime")) {
+			if (hasConstraint(e, "fk_booking_showtime") || hasConstraint(e, "showtime_seat_showtime_id_fkey")) {
 				return new HoldOutcome.ShowtimeGone();
 			}
 			throw e;

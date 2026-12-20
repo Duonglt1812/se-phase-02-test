@@ -37,6 +37,7 @@ import vn.edu.uet.cinema.business.showtime.inventory.DeleteOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.HoldOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.PayOutcome;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatInventory;
+import vn.edu.uet.cinema.business.showtime.inventory.SeatOccupancy;
 import vn.edu.uet.cinema.business.showtime.inventory.SeatStatus;
 import vn.edu.uet.cinema.config.BookingMetrics;
 import vn.edu.uet.cinema.config.SeatInventoryStrategy;
@@ -48,11 +49,13 @@ import vn.edu.uet.cinema.config.SeatInventoryStrategy;
 @Repository("jpaSeatInventory")
 public class JpaSeatInventory implements SeatInventory {
 
-	private static final String FIND_OCCUPIED_SEATS_SQL = """
-		select s.seat_id, b.status from booked_seat s join booking b on b.id = s.booking_id
+	private static final String OCCUPIED_SEATS_FROM_SQL = """
+		from booked_seat s join booking b on b.id = s.booking_id
 		where s.showtime_id = ? and
 		(b.status in ('CONFIRMED', 'REFUNDED') or (b.status = 'PENDING' and b.expires_at > ?))
 		""";
+	private static final String FIND_OCCUPIED_SEATS_SQL = "select s.seat_id, b.status " + OCCUPIED_SEATS_FROM_SQL;
+	private static final String FIND_OCCUPANCIES_SQL = "select s.seat_id, b.status, b.expires_at " + OCCUPIED_SEATS_FROM_SQL;
 
 	private static final String PAY_CONFIRM_AND_INSERT_SQL = """
 		WITH updated AS (
@@ -91,6 +94,17 @@ public class JpaSeatInventory implements SeatInventory {
 			map.put(rs.getObject("seat_id", UUID.class),
 				"PENDING".equals(rs.getString("status")) ? SeatStatus.HELD : SeatStatus.SOLD);
 		} while (rs.next());
+		return map;
+	}
+
+	private static Map<UUID, SeatOccupancy> extractOccupancies(ResultSet rs) throws SQLException {
+		Map<UUID, SeatOccupancy> map = new HashMap<>();
+		while (rs.next()) {
+			boolean held = "PENDING".equals(rs.getString("status"));
+			map.put(rs.getObject("seat_id", UUID.class), held
+				? new SeatOccupancy(SeatStatus.HELD, rs.getObject("expires_at", OffsetDateTime.class).toInstant())
+				: new SeatOccupancy(SeatStatus.SOLD, null));
+		}
 		return map;
 	}
 
@@ -469,6 +483,23 @@ public class JpaSeatInventory implements SeatInventory {
 					.param(2, OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
 					.query(JpaSeatInventory::extractOccupiedSeats);
 			});
+	}
+
+	@Override
+	public Map<UUID, SeatOccupancy> occupancies(UUID showtimeId, Instant now) {
+		return metrics.timeDbQuery("statuses", "find_occupied_seats", strategy.value(), () -> {
+			if (jdbc == null) {
+				return jpa.findOccupiedSeats(showtimeId, now).stream().collect(Collectors.toMap(
+					BookingEntityRepository.OccupiedSeat::getSeatId,
+					seat -> "PENDING".equals(seat.getStatus())
+						? new SeatOccupancy(SeatStatus.HELD, seat.getExpiresAt())
+						: new SeatOccupancy(SeatStatus.SOLD, null)));
+			}
+			return jdbc.sql(FIND_OCCUPANCIES_SQL)
+				.param(1, showtimeId)
+				.param(2, OffsetDateTime.ofInstant(now, ZoneOffset.UTC))
+				.query(JpaSeatInventory::extractOccupancies);
+		});
 	}
 
 	/** The order of ADR 0005; see it before changing anything here. */
