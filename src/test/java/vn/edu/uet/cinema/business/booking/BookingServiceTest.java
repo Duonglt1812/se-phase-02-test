@@ -420,7 +420,7 @@ class BookingServiceTest {
 	void malformedIdempotencyKeyIsRejectedAsInvalidBooking() {
 		Booking pending = stored(BookingStatus.PENDING, NOW.plusSeconds(60));
 
-		for (String badKey : List.of("", "   ", "k".repeat(129), "bad\0key")) {
+		for (String badKey : List.of("", "   ", "k".repeat(129), "   " + "k".repeat(128), "bad\0key")) {
 			assertThatThrownBy(() -> service.pay(customerId, pending.id(), NOW, badKey))
 				.isInstanceOf(InvalidBookingException.class);
 		}

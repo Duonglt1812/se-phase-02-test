@@ -141,10 +141,10 @@ class AccountController {
 		}
 	}
 
-	@GetMapping("/api/me")
+	@GetMapping(value = "/api/me", produces = MediaType.APPLICATION_JSON_VALUE)
 	@Operation(summary = "Get the authenticated account", description = "Returns the account identified by the JWT subject. "
 		+ "Any authenticated role may call this operation; if the account no longer exists the response is 404.")
-	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = "*/*",
+	@ApiResponse(responseCode = "200", description = "OK", content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE,
 		schema = @Schema(implementation = AccountResponse.class)))
 	@SecurityRequirement(name = OpenApiConfig.BEARER_AUTH)
 	ResponseEntity<byte[]> me(@AuthenticationPrincipal Jwt jwt) {

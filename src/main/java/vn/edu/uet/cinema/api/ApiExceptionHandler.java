@@ -1,6 +1,7 @@
 package vn.edu.uet.cinema.api;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -335,6 +336,12 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 	@ExceptionHandler
 	ProblemDetail invalidShowtime(InvalidShowtimeException e) {
 		return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
+	}
+
+	@ExceptionHandler(DateTimeException.class)
+	ProblemDetail dateTimeOutOfRange(DateTimeException e) {
+		return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
+			"Date or time value is out of supported range.");
 	}
 
 	@ExceptionHandler
