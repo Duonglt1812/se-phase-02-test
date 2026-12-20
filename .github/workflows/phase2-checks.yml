@@ -47,12 +47,12 @@ jobs:
         with:
           context: .
           load: true
-          tags: se-phase-01:ci
+          tags: se-phase-02:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
           no-cache-filters: runtime
       - name: Package image artifact
-        run: docker save se-phase-01:ci | gzip -1 > "${{ runner.temp }}/app-image.tar.gz"
+        run: docker save se-phase-02:ci | gzip -1 > "${{ runner.temp }}/app-image.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: app-image
@@ -116,12 +116,14 @@ jobs:
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
           -v "${{ runner.temp }}/trivy-cache:/trivy-cache"
           aquasec/trivy:0.69.3 image --quiet --cache-dir /trivy-cache --skip-db-update --skip-java-db-update
-          --severity CRITICAL,HIGH --exit-code 1 se-phase-01:ci
+          --severity CRITICAL,HIGH --exit-code 1 se-phase-02:ci
 
   api:
     name: Newman and Schemathesis
     needs: build-image
     runs-on: ubuntu-latest
+    env:
+      APP_IMAGE: se-phase-02:ci
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -129,15 +131,14 @@ jobs:
           name: app-image
           path: ${{ runner.temp }}
       - name: Load application image
-        run: |
-          docker load -i "${{ runner.temp }}/app-image.tar.gz"
-          docker tag se-phase-01:ci ghcr.io/14m6d4/se-phase-01:latest
+        run: docker load -i "${{ runner.temp }}/app-image.tar.gz"
       - name: Start the stack
         run: |
           printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\nADMIN_EMAIL=admin@cinema.local\nADMIN_PASSWORD=%s\n' \
             "$(openssl rand -hex 16)" "$(openssl rand -base64 48 | tr -d '\n')" "$(openssl rand -hex 12)" > .env
           docker compose up -d --no-build
-          for i in $(seq 1 60); do curl -sf localhost:8080/actuator/health && break; sleep 3; done
+          curl -fsS --max-time 3 --retry 59 --retry-all-errors --retry-delay 3 --retry-max-time 180 \
+            http://127.0.0.1:8080/actuator/health || exit 1
       - name: Newman, booking flow
         run: |
           set -a; . ./.env; set +a
@@ -173,6 +174,7 @@ jobs:
               -H "Authorization: Bearer $token" --checks not_a_server_error -n 100 --no-color
           done
       - name: Schemathesis, every check (report only)
+        # B9 (#84): make this step required after the OpenAPI contract fixes pass all checks.
         continue-on-error: true
         run: |
           set -a; . ./.env; set +a
@@ -190,7 +192,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       COMPOSE: docker compose -f docker-compose.yml -f loadtest/locust/compose.kaggle-like.yml
-      BASE_URL: http://localhost:18080
+      BASE_URL: http://127.0.0.1:18080
+      APP_IMAGE: se-phase-02:ci
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -204,8 +207,9 @@ jobs:
           printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\nADMIN_EMAIL=admin@cinema.local\nADMIN_PASSWORD=%s\n' \
             "$(openssl rand -hex 16)" "$(openssl rand -base64 48 | tr -d '\n')" "$(openssl rand -hex 12)" > .env
           export APP_CPUS="0-$(($(nproc) - 1))"
-          APP_IMAGE=se-phase-01:ci $COMPOSE up -d --no-build
-          for i in $(seq 1 60); do curl -sf localhost:18080/actuator/health && break; sleep 3; done
+          $COMPOSE up -d --no-build
+          curl -fsS --max-time 3 --retry 59 --retry-all-errors --retry-delay 3 --retry-max-time 180 \
+            http://127.0.0.1:18080/actuator/health || exit 1
           $COMPOSE exec -T db psql -v ON_ERROR_STOP=1 -U cinema -d cinema -q < loadtest/seed.sql
       - run: pip install locust==2.47.0
       - name: Each scenario for 20 s at 25 users, SLA p95 < 600ms, no failed request

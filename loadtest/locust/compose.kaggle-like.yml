@@ -11,8 +11,8 @@ services:
     volumes:
       - pgdata14:/var/lib/postgresql/data
   app:
-    # Pick the build to measure: APP_IMAGE=se-phase-01:<label> docker compose ... up -d --no-build app
-    image: "${APP_IMAGE:-ghcr.io/14m6d4/se-phase-01:latest}"
+    # Pick the build to measure: APP_IMAGE=se-phase-02:<label> docker compose ... up -d --no-build app
+    image: "${APP_IMAGE:-ghcr.io/duonglt1812/se-phase-02-test:latest}"
     cpuset: "${APP_CPUS:-1-3}"
     environment:
       # Experiment knob: Hibernate logs every unique violation (a lost seat race, ADR 0004) at WARN.

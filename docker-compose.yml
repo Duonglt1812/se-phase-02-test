@@ -19,7 +19,7 @@ services:
 
   app:
     build: .
-    image: ghcr.io/14m6d4/se-phase-01:latest
+    image: "${APP_IMAGE:-ghcr.io/duonglt1812/se-phase-02-test:latest}"
     environment:
       DB_URL: jdbc:postgresql://db:5432/cinema?reWriteBatchedInserts=true
       DB_USERNAME: cinema
