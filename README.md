@@ -332,7 +332,8 @@ Phase 1 deliberately stops short of these; phase 2 reruns the [load test](docs/l
 | [`docs/development.md`](docs/development.md) | Running without Compose, configuration, project layout |
 | [`docs/adr/`](docs/adr/) | Architecture decisions and why they were made |
 | [`docs/loadtest-baseline.md`](docs/loadtest-baseline.md) | Accepted Kaggle load-test results |
-| [`docs/loadtest-phase2.md`](docs/loadtest-phase2.md) | Final Phase 2 Kaggle load-test results (`n = 2`), SQL/WAL evidence, and Phase 1 comparison |
+| [`docs/phase2/README.md`](docs/phase2/README.md) | Phase 2 overview, changes since Phase 1, new APIs, CI gates, and performance summary |
+| [`docs/phase2/loadtest-phase2.md`](docs/phase2/loadtest-phase2.md) | Final Phase 2 Kaggle load-test results (`n = 2`), SQL/WAL evidence, and Phase 1 comparison |
 | [`loadtest/README.md`](loadtest/README.md) | Load-test scenarios, seed data, and how to run them locally or on Kaggle |
 
 ## License

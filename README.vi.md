@@ -332,7 +332,8 @@ Phase 1 cố ý chưa làm những việc dưới đây; phase 2 sẽ chạy l�
 | [`docs/development.vi.md`](docs/development.vi.md) | Chạy không cần Compose, cấu hình, cấu trúc dự án |
 | [`docs/adr/`](docs/adr/) | Các quyết định kiến trúc và lý do (mỗi ADR có bản `.vi.md`) |
 | [`docs/loadtest-baseline.vi.md`](docs/loadtest-baseline.vi.md) | Kết quả load test trên Kaggle đã được chấp nhận |
-| [`docs/loadtest-phase2.md`](docs/loadtest-phase2.md) | Kết quả load test cuối kỳ Phase 2 trên Kaggle (`n = 2`), bằng chứng SQL/WAL và đối chiếu Phase 1 |
+| [`docs/phase2/README.md`](docs/phase2/README.md) | Tổng quan Phase 2, các thay đổi so với Phase 1, API mới, kiểm thử và tóm tắt hiệu năng |
+| [`docs/phase2/loadtest-phase2.md`](docs/phase2/loadtest-phase2.md) | Kết quả load test cuối kỳ Phase 2 trên Kaggle (`n = 2`), bằng chứng SQL/WAL và đối chiếu Phase 1 |
 | [`loadtest/README.vi.md`](loadtest/README.vi.md) | Các scenario load test, dữ liệu seed, cách chạy trên máy hoặc trên Kaggle |
 
 ## Giấy phép
