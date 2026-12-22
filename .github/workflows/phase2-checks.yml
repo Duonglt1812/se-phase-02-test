@@ -25,6 +25,35 @@ jobs:
           java-version: '21'
           cache: maven
       - run: ./mvnw -B verify
+      - name: Upload JUnit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-reports
+          path: |
+            target/surefire-reports/*.xml
+            target/failsafe-reports/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  sast:
+    name: Semgrep SAST (Java & OWASP Top 10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Semgrep SAST
+        run: >
+          docker run --rm -v "$PWD":/src -w /src semgrep/semgrep:latest
+          semgrep scan --config p/java --config p/owasp-top-ten --severity ERROR --error
+          --sarif --output /src/semgrep.sarif src/main/java
+      - name: Upload Semgrep SARIF
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-sast-sarif
+          path: semgrep.sarif
+          if-no-files-found: ignore
+          retention-days: 7
 
   secrets:
     name: Gitleaks (full history)
@@ -143,7 +172,8 @@ jobs:
           set -a; . ./.env; set +a
           npx --yes newman@6.2.3 run apitest/booking-flow.postman_collection.json \
             --env-var baseUrl=http://localhost:8080 --env-var adminEmail="$ADMIN_EMAIL" --env-var adminPassword="$ADMIN_PASSWORD" \
-            --folder "Setup" --folder "Access rules" --folder "Catalogue" --folder "Booking" --folder "Cancellation"
+            --folder "Setup" --folder "Access rules" --folder "Catalogue" --folder "Booking" --folder "Cancellation" \
+            --reporters cli,json --reporter-json-export newman-booking-flow.json
       - name: Newman, known bugs (report only)
         continue-on-error: true
         run: |
@@ -153,10 +183,11 @@ jobs:
             --folder "Setup" --folder "Catalogue" --folder "Known bugs (phase 2)"
       - name: Nuclei DAST vulnerability scan (Spring Boot, Misconfiguration, Exposure)
         run: >
-          docker run --rm --network host -v "$PWD/.github/nuclei":/templates projectdiscovery/nuclei:latest
+          docker run --rm --network host -v "$PWD/.github/nuclei":/templates -v "$PWD":/out projectdiscovery/nuclei:latest
           -t /templates
           -u http://localhost:8080
           -severity critical,high
+          -jsonl -o /out/nuclei-results.jsonl
           -duc
       - name: Schemathesis, no server errors (Admin, Customer, and Anonymous)
         run: |
@@ -179,7 +210,18 @@ jobs:
           ADMIN=$(jq -n --arg e "$ADMIN_EMAIL" --arg p "$ADMIN_PASSWORD" '{email:$e,password:$p}' |
             curl -s -X POST localhost:8080/api/auth/login -H 'Content-Type: application/json' -d @- | jq -r .accessToken)
           pipx run schemathesis==4.33.4 run docs/openapi.json --url http://localhost:8080 \
-            -H "Authorization: Bearer $ADMIN" --checks all -n 50 --no-color
+            -H "Authorization: Bearer $ADMIN" --checks all -n 50 --no-color | tee schemathesis-all.txt
+      - name: Upload API & DAST reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-dast-reports
+          path: |
+            newman-booking-flow.json
+            nuclei-results.jsonl
+            schemathesis-all.txt
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Service log on failure
         if: failure()
         run: docker compose logs app | tail -100

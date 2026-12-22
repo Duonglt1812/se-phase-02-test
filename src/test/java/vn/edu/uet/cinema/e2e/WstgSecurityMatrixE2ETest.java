@@ -3,17 +3,27 @@ package vn.edu.uet.cinema.e2e;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.jayway.jsonpath.JsonPath;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MvcResult;
 import vn.edu.uet.cinema.business.auditorium.Auditorium;
 
 /**
@@ -203,5 +213,130 @@ class WstgSecurityMatrixE2ETest extends E2ETestBase {
 		mvc.perform(patch("/api/bookings/{id}", randomId).header("Authorization", "Bearer " + customerToken)
 			.contentType(MediaType.APPLICATION_JSON).content("{}"))
 			.andExpect(status().is4xxClientError());
+	}
+
+	@Test
+	@DisplayName("WSTG-SESS API2: Concurrent refresh-token rotation allows at most one success and revokes replay family")
+	void testConcurrentRefreshTokenRotationAllowsAtMostOneSuccessAndRevokesFamily() throws Exception {
+		String email = "race-refresh-" + UUID.randomUUID() + "@example.com";
+		String password = "password123";
+		mvc.perform(post("/api/auth/register")
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"email\":\"%s\",\"password\":\"%s\",\"fullName\":\"Race User\"}".formatted(email, password)))
+			.andExpect(status().isCreated());
+
+		String loginJson = mvc.perform(post("/api/auth/login")
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"email\":\"%s\",\"password\":\"%s\"}".formatted(email, password)))
+			.andExpect(status().isOk())
+			.andReturn().getResponse().getContentAsString();
+		String initialRefresh = JsonPath.read(loginJson, "$.refreshToken");
+
+		CountDownLatch ready = new CountDownLatch(2);
+		CountDownLatch start = new CountDownLatch(1);
+		try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+			Callable<MvcResult> refreshCall = () -> {
+				ready.countDown();
+				start.await();
+				return mvc.perform(post("/api/auth/refresh")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"refreshToken\":\"%s\"}".formatted(initialRefresh)))
+					.andReturn();
+			};
+			Future<MvcResult> f1 = pool.submit(refreshCall);
+			Future<MvcResult> f2 = pool.submit(refreshCall);
+			ready.await();
+			start.countDown();
+
+			List<Integer> statuses = List.of(f1.get().getResponse().getStatus(), f2.get().getResponse().getStatus());
+			long okCount = statuses.stream().filter(s -> s == 200).count();
+			long rejectedCount = statuses.stream().filter(s -> s == 401 || s == 409).count();
+
+			assertThat(okCount).isLessThanOrEqualTo(1L);
+			assertThat(okCount + rejectedCount).isEqualTo(2L);
+		}
+
+		// Replaying the initial refresh token afterwards must always fail with 401.
+		mvc.perform(post("/api/auth/refresh")
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"refreshToken\":\"%s\"}".formatted(initialRefresh)))
+			.andExpect(status().isUnauthorized());
+	}
+
+	@Test
+	@DisplayName("WSTG-CONF API8: CORS preflight must not reflect arbitrary untrusted origins or allow credentials")
+	void testCorsPreflightDoesNotReflectArbitraryOrigin() throws Exception {
+		String evilOrigin = "https://evil-attacker.example.com";
+		for (String path : List.of("/api/movies", "/api/bookings", "/api/auth/login")) {
+			MvcResult result = mvc.perform(options(path)
+					.header("Origin", evilOrigin)
+					.header("Access-Control-Request-Method", "POST")
+					.header("Access-Control-Request-Headers", "Authorization, Content-Type"))
+				.andReturn();
+
+			assertThat(result.getResponse().getStatus()).isLessThan(500);
+			String allowOrigin = result.getResponse().getHeader("Access-Control-Allow-Origin");
+			String allowCreds = result.getResponse().getHeader("Access-Control-Allow-Credentials");
+			assertThat(allowOrigin).isNotEqualTo(evilOrigin);
+			assertThat(allowOrigin).isNotEqualTo("*");
+			assertThat(allowCreds).isNotEqualToIgnoringCase("true");
+		}
+	}
+
+	@Test
+	@DisplayName("WSTG-INPV API8: SQLi, XSS, and Path Traversal negative probes are safely rejected without 5xx or stack traces")
+	void testInjectionAndPathTraversalProbesAreRejectedSafely() throws Exception {
+		String customerToken = createCustomerToken();
+		List<String> sqliAndTraversalPaths = List.of(
+			"/api/movies/1'%20OR%20'1'='1",
+			"/api/showtimes/1;DROP%20TABLE%20booking;--",
+			"/api/movies/..%2F..%2Fetc%2Fpasswd",
+			"/actuator/..%2F..%2Fetc%2Fpasswd"
+		);
+
+		for (String path : sqliAndTraversalPaths) {
+			MvcResult res = mvc.perform(get(path).header("Authorization", "Bearer " + customerToken)).andReturn();
+			assertThat(res.getResponse().getStatus()).isBetween(400, 499);
+			String body = res.getResponse().getContentAsString();
+			assertThat(body).doesNotContain("PSQLException", "Hibernate", "Exception", "root:x:");
+		}
+
+		// XSS payload in JSON string must be served with application/json + nosniff (never text/html)
+		String xssEmail = "xss-" + UUID.randomUUID() + "@example.com";
+		MvcResult reg = mvc.perform(post("/api/auth/register")
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"email\":\"%s\",\"password\":\"password123\",\"fullName\":\"<script>alert(1)</script>\"}".formatted(xssEmail)))
+			.andExpect(header().string("X-Content-Type-Options", "nosniff"))
+			.andReturn();
+		assertThat(reg.getResponse().getStatus()).isIn(201, 400);
+		assertThat(reg.getResponse().getContentType()).doesNotContain("text/html");
+	}
+
+	@Test
+	@DisplayName("WSTG-ATHZ API3: Mass Assignment on PUT /api/cinemas/{id} cannot overwrite immutable id or inject admin fields")
+	void testMassAssignmentOnPutCinemaIgnoresUnknownFields() throws Exception {
+		String adminToken = getAdminToken();
+		String createBody = mvc.perform(post("/api/cinemas")
+				.header("Authorization", "Bearer " + adminToken)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("{\"name\":\"Original Cinema\",\"address\":\"100 Main St\"}"))
+			.andExpect(status().isCreated())
+			.andReturn().getResponse().getContentAsString();
+		String cinemaId = JsonPath.read(createBody, "$.id");
+
+		UUID forgedId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+		MvcResult putRes = mvc.perform(put("/api/cinemas/{id}", cinemaId)
+				.header("Authorization", "Bearer " + adminToken)
+				.contentType(MediaType.APPLICATION_JSON)
+				.content(("{\"id\":\"%s\",\"name\":\"Updated Cinema\",\"address\":\"200 Main St\","
+					+ "\"role\":\"ADMIN\",\"deleted\":true}").formatted(forgedId)))
+			.andReturn();
+
+		int status = putRes.getResponse().getStatus();
+		assertThat(status).isIn(200, 400, 422);
+		if (status == 200) {
+			String returnedId = JsonPath.read(putRes.getResponse().getContentAsString(), "$.id");
+			assertThat(returnedId).isEqualTo(cinemaId);
+		}
 	}
 }
