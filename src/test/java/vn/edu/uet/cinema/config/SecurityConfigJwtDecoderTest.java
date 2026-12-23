@@ -3,6 +3,7 @@ package vn.edu.uet.cinema.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -11,6 +12,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import javax.crypto.SecretKey;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -33,6 +35,7 @@ import vn.edu.uet.cinema.business.account.InMemoryTokenBlacklist;
 
 /**
  * Verifies that zero clock skew prevents logged-out tokens from being resurrected during [exp, exp + 60s] (S2).
+ * Also verifies WSTG-ATHN / API2: JWT decoder rejects tampered, re-signed, differently-keyed, and unsigned tokens.
  */
 class SecurityConfigJwtDecoderTest {
 
@@ -186,6 +189,49 @@ class SecurityConfigJwtDecoderTest {
 		assertThat(authManager.authenticate(new BearerTokenAuthenticationToken(secondToken)).isAuthenticated()).isTrue();
 		clock.set(expiresAt.plusMillis(1));
 		assertThatThrownBy(() -> decoder.decode(secondToken)).isInstanceOf(BadJwtException.class);
+	}
+
+	@Test
+	void rejectsTamperedPayloadTamperedSignatureWrongKeyAndAlgNone() {
+		Instant issuedAt = Instant.parse("2026-11-26T10:00:00Z");
+		Instant expiresAt = issuedAt.plus(Duration.ofMinutes(15));
+		Clock clock = Clock.fixed(issuedAt.plusSeconds(30), ZoneOffset.UTC);
+
+		SecurityConfig security = new SecurityConfig();
+		SecretKey key = security.jwtKey("wstg-athn-primary-secret-at-least-32-bytes");
+		SecretKey wrongKey = security.jwtKey("wstg-athn-wrong-key-secret-least-32-bytes");
+		JwtEncoder encoder = security.jwtEncoder(key);
+		JwtEncoder wrongEncoder = security.jwtEncoder(wrongKey);
+		InMemoryTokenBlacklist blacklist = new InMemoryTokenBlacklist(100, clock);
+		JwtDecoder decoder = security.jwtDecoder(key, blacklist, clock);
+
+		String validToken = encodeToken(encoder, issuedAt, expiresAt);
+		String[] parts = validToken.split("\\.");
+		assertThat(parts).hasSize(3);
+
+		// 1. Tampered payload (escalate CUSTOMER -> ADMIN without re-signing).
+		String escalatedPayload = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+			("{\"sub\":\"" + UUID.randomUUID() + "\",\"roles\":[\"ADMIN\"],\"iat\":" + issuedAt.getEpochSecond()
+				+ ",\"exp\":" + expiresAt.getEpochSecond() + "}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+		String tamperedPayloadToken = parts[0] + "." + escalatedPayload + "." + parts[2];
+		assertThatThrownBy(() -> decoder.decode(tamperedPayloadToken)).isInstanceOf(JwtException.class);
+
+		// 2. Tampered signature (modify first char so actual HMAC bits change, not Base64Url trailing padding bits).
+		String sig = parts[2];
+		char first = sig.charAt(0);
+		String tamperedSig = (first == 'A' ? 'B' : 'A') + sig.substring(1);
+		String tamperedSigToken = parts[0] + "." + parts[1] + "." + tamperedSig;
+		assertThatThrownBy(() -> decoder.decode(tamperedSigToken)).isInstanceOf(JwtException.class);
+
+		// 3. Signed with a different secret key.
+		String wrongKeyToken = encodeToken(wrongEncoder, issuedAt, expiresAt);
+		assertThatThrownBy(() -> decoder.decode(wrongKeyToken)).isInstanceOf(JwtException.class);
+
+		// 4. Unsigned alg=none token.
+		String noneHeader = java.util.Base64.getUrlEncoder().withoutPadding()
+			.encodeToString("{\"alg\":\"none\",\"typ\":\"JWT\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+		String algNoneToken = noneHeader + "." + parts[1] + ".";
+		assertThatThrownBy(() -> decoder.decode(algNoneToken)).isInstanceOf(JwtException.class);
 	}
 
 	private static String encodeToken(JwtEncoder encoder, Instant issuedAt, Instant expiresAt) {
